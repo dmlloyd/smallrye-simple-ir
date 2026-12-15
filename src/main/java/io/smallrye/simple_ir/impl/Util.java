@@ -8,6 +8,8 @@ import java.lang.classfile.attribute.StackMapFrameInfo.UninitializedVerification
 import java.lang.classfile.attribute.StackMapFrameInfo.VerificationTypeInfo;
 import java.lang.constant.ClassDesc;
 import java.lang.constant.ConstantDesc;
+import java.lang.constant.ConstantDescs;
+import java.lang.constant.DynamicConstantDesc;
 import java.util.Collections;
 import java.util.List;
 import java.util.function.Supplier;
@@ -126,7 +128,7 @@ public final class Util {
         Assert.checkNotNullParam("opcode", opcode);
         return switch (opcode) {
             case ACONST_NULL -> {
-                if (desc != null) {
+                if (desc != null && !ConstantDescs.NULL.equals(desc)) {
                     throw new IllegalArgumentException("ACONST_NULL must have null constantValue, got: " + desc);
                 }
                 yield JavaTypes.JT_NULL;
@@ -158,6 +160,7 @@ public final class Util {
                     case Double _ -> JavaTypes.JT_DOUBLE;
                     case String _ -> JavaTypes.JT_STRING;
                     case ClassDesc _ -> JavaTypes.JT_CLASS;
+                    case DynamicConstantDesc<?> dcd -> JavaType.of(dcd.constantType());
                     default -> JavaTypes.JT_OBJECT;
                 };
             }

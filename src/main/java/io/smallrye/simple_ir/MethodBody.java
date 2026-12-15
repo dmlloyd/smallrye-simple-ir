@@ -535,6 +535,12 @@ public final class MethodBody {
         return new MethodBody(methodType, accessFlags, thisSlot, paramSlots, startNode);
     }
 
+    /// Package-private factory allowing [SimpleIR#read] to supply pre-enriched {@code this} and formal parameter slots.
+    static MethodBody create(final JavaMethodType methodType, final int accessFlags, final LocalSlot thisSlot,
+            final List<LocalSlot> parameterSlots, final StartNode startNode) {
+        return new MethodBody(methodType, accessFlags, thisSlot, parameterSlots, startNode);
+    }
+
     /// Creates a new method body for the given method type and access flags.
     ///
     /// @param methodType the method type descriptor (must not be {@code null})

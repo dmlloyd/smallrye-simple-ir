@@ -735,5 +735,13 @@ public final class BasicBlock {
         public BasicBlock build() {
             return new BasicBlock(ref, activeLocalSlots, localSlots, stackSlots, instructions, exceptionHandlers);
         }
+
+        /// Clears simulated instructions, stack slots, and local slots while keeping block identity and exception handlers.
+        void clearForResimulation() {
+            activeLocalSlots.clear();
+            localSlots.clear();
+            stackSlots.clear();
+            instructions.clear();
+        }
     }
 }

@@ -51,6 +51,7 @@ import java.lang.constant.ConstantDesc;
 import java.lang.constant.DirectMethodHandleDesc;
 import java.lang.constant.DynamicCallSiteDesc;
 import java.lang.constant.MethodTypeDesc;
+import java.lang.reflect.Modifier;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -97,6 +98,7 @@ import io.smallrye.simple_ir.node.Node;
 import io.smallrye.simple_ir.node.NopInstructionNode;
 import io.smallrye.simple_ir.node.ReturnInstructionNode;
 import io.smallrye.simple_ir.node.StackSlotNode;
+import io.smallrye.simple_ir.node.StartNode;
 import io.smallrye.simple_ir.node.StoreInstructionNode;
 import io.smallrye.simple_ir.node.SwitchCase;
 import io.smallrye.simple_ir.node.SwitchInstructionNode;
@@ -258,6 +260,7 @@ public final class SimpleIR {
     ///
     /// @param codeModel the classfile code model (must not be {@code null})
     /// @return the parsed method body
+    /// @throws UnresolvedTargetException if a branch, jump, switch, or exception handler targets an unknown label
     public MethodBody read(final CodeModel codeModel) {
         Assert.checkNotNullParam("codeModel", codeModel);
         final MethodModel parentMethod = codeModel.parent().orElse(null);
@@ -268,8 +271,6 @@ public final class SimpleIR {
                 .flatMap(MethodModel::parent)
                 .map(cm -> cm.thisClass().asSymbol())
                 .orElse(null);
-
-        final MethodBody body = MethodBody.create(methodType, accessFlags, declaringClass);
 
         // Collect upfront local slot type annotations from CodeModel attributes
         final List<List<TypeAnnotationEntry>> slotTypeAnnotations = new ArrayList<>();
@@ -286,33 +287,78 @@ public final class SimpleIR {
             });
         }
 
-        final List<PinnedLocalSlot> pinnedSlots = new ArrayList<>();
-        if (body.thisSlot() instanceof PinnedLocalSlot p) {
-            final List<TypeAnnotationEntry> anns = Util.getAt(slotTypeAnnotations, p.physicalIndex());
-            final PinnedLocalSlot actualThis = anns != null && !anns.isEmpty()
-                    ? createPinnedSlotWithAnnotations(p.physicalIndex(), p.type(), p.name(), slotTypeAnnotations)
-                    : p;
-            Util.setAt(pinnedSlots, actualThis.physicalIndex(), actualThis);
-        }
-        for (final LocalSlot s : body.parameterSlots()) {
-            if (s instanceof PinnedLocalSlot p) {
-                final List<TypeAnnotationEntry> anns = Util.getAt(slotTypeAnnotations, p.physicalIndex());
-                final PinnedLocalSlot actualParam = anns != null && !anns.isEmpty()
-                        ? createPinnedSlotWithAnnotations(p.physicalIndex(), p.type(), p.name(), slotTypeAnnotations)
-                        : p;
-                Util.setAt(pinnedSlots, actualParam.physicalIndex(), actualParam);
+        final CodeAttribute codeAttr = codeModel instanceof CodeAttribute ca ? ca : null;
+        final List<CodeElement> elements = codeModel.elementList();
+
+        // Pre-collect LVT and LVTT entries so parameter and local variable metadata are available before simulation
+        final List<LocalVariable> rawLocalVars = new ArrayList<>();
+        final List<LocalVariableType> rawLocalVarTypes = new ArrayList<>();
+        if (retainLocalVariables) {
+            for (final CodeElement el : elements) {
+                if (el instanceof LocalVariable lv) {
+                    rawLocalVars.add(lv);
+                } else if (el instanceof LocalVariableType lvt) {
+                    rawLocalVarTypes.add(lvt);
+                }
             }
         }
 
+        final Map<String, Signature> typeSignatures = new HashMap<>();
+        for (final LocalVariableType lvt : rawLocalVarTypes) {
+            typeSignatures.put(lvt.name().stringValue() + "#" + lvt.slot(), lvt.signatureSymbol());
+        }
+
+        // Build enriched thisSlot and parameterSlots incorporating LVT names, generic types, and type annotations
+        final boolean isStatic = Modifier.isStatic(accessFlags);
+        final List<LocalSlotNode> formalNodes = new ArrayList<>();
+        final List<LocalSlot> paramSlots = new ArrayList<>();
+        final List<PinnedLocalSlot> pinnedSlots = new ArrayList<>();
+
+        int formalSlotIdx = 0;
+        final LocalSlot thisSlot;
+        if (!isStatic) {
+            final JavaType baseThis = declaringClass != null ? JavaType.ofClass(declaringClass) : JavaTypes.JT_OBJECT;
+            final LocalVariable thisLv = findPrimaryLocalVar(rawLocalVars, formalSlotIdx, codeAttr);
+            final String thisName = thisLv != null ? thisLv.name().stringValue() : "this";
+            final PinnedLocalSlot actualThis = createPinnedSlotWithAnnotations(formalSlotIdx, baseThis, thisName,
+                    slotTypeAnnotations);
+            thisSlot = actualThis;
+            formalNodes.add(new LocalSlotNode(Location.NONE, actualThis, actualThis.type()));
+            Util.setAt(pinnedSlots, formalSlotIdx, actualThis);
+            formalSlotIdx += 1;
+        } else {
+            thisSlot = null;
+        }
+
+        for (int i = 0; i < methodType.parameterCount(); i++) {
+            final JavaType pType = methodType.parameterType(i);
+            final LocalVariable paramLv = findPrimaryLocalVar(rawLocalVars, formalSlotIdx, codeAttr);
+            final String paramName = paramLv != null ? paramLv.name().stringValue() : "arg" + i;
+            JavaType resolvedType = pType;
+            if (paramLv != null) {
+                final Signature sig = typeSignatures.get(paramName + "#" + formalSlotIdx);
+                if (sig != null && !pType.hasGenericSignature()) {
+                    resolvedType = fromSignature(sig);
+                }
+            }
+            final PinnedLocalSlot actualParam = createPinnedSlotWithAnnotations(formalSlotIdx, resolvedType, paramName,
+                    slotTypeAnnotations);
+            paramSlots.add(actualParam);
+            formalNodes.add(new LocalSlotNode(Location.NONE, actualParam, actualParam.type()));
+            Util.setAt(pinnedSlots, formalSlotIdx, actualParam);
+            formalSlotIdx += pType.slotSize();
+        }
+
+        final StartNode startNode = new StartNode(Location.NONE, formalNodes);
+        final MethodBody body = MethodBody.create(methodType, accessFlags, thisSlot, paramSlots, startNode);
+
         // Pass 1: Partition CodeElements into basic block chunks at label/branch boundaries
-        final CodeAttribute codeAttr = codeModel instanceof CodeAttribute ca ? ca : null;
-        final List<CodeElement> elements = codeModel.elementList();
-        final Map<Label, BasicBlock.Builder> labelToBlockBuilder = new IdentityHashMap<>();
         final Map<Label, BlockRef> labelToBlockRef = new IdentityHashMap<>();
+        final Map<Label, Integer> labelToChunkIdx = new IdentityHashMap<>();
         final List<BlockParseChunk> chunks = new ArrayList<>();
 
         int currentBci = 0;
-        BlockParseChunk currentChunk = new BlockParseChunk(BasicBlock.builder(body.newBlockRef()), 0);
+        BlockParseChunk currentChunk = new BlockParseChunk(BasicBlock.builder(body.newBlockRef()), 0, 0);
         chunks.add(currentChunk);
 
         for (final CodeElement el : elements) {
@@ -324,159 +370,305 @@ public final class SimpleIR {
                             currentBci = labelBci;
                         }
                     }
-                    if (!currentChunk.elements.isEmpty()) {
-                        currentChunk = new BlockParseChunk(BasicBlock.builder(body.newBlockRef()), currentBci);
+                    if (currentChunk.hasInstruction) {
+                        currentChunk = new BlockParseChunk(BasicBlock.builder(body.newBlockRef()), currentBci, chunks.size());
                         chunks.add(currentChunk);
                     }
-                    labelToBlockBuilder.put(lbl, currentChunk.builder);
                     labelToBlockRef.put(lbl, currentChunk.builder.ref());
+                    labelToChunkIdx.put(lbl, Integer.valueOf(currentChunk.chunkIndex));
                     currentChunk.labels.add(lbl);
                     currentChunk.startBci = Math.min(currentChunk.startBci, currentBci);
                     currentChunk.endBci = Math.max(currentChunk.endBci, currentBci);
                 }
                 case Instruction inst -> {
+                    currentChunk.hasInstruction = true;
                     currentChunk.elements.add(el);
                     currentChunk.startBci = Math.min(currentChunk.startBci, currentBci);
                     currentBci += inst.sizeInBytes();
                     currentChunk.endBci = Math.max(currentChunk.endBci, currentBci);
                     if (isTerminalInstruction(inst)) {
-                        currentChunk = new BlockParseChunk(BasicBlock.builder(body.newBlockRef()), currentBci);
+                        currentChunk = new BlockParseChunk(BasicBlock.builder(body.newBlockRef()), currentBci, chunks.size());
                         chunks.add(currentChunk);
                     }
                 }
-                default -> {
-                    currentChunk.elements.add(el);
+                default -> currentChunk.elements.add(el);
+            }
+        }
+
+        // Prune trailing empty unlabeled chunk left after a final terminal instruction
+        if (chunks.size() > 1) {
+            final BlockParseChunk last = chunks.getLast();
+            if (!last.hasInstruction && last.labels.isEmpty()) {
+                chunks.removeLast();
+            }
+        }
+
+        // Pre-resolve LVT scopes to chunks and register slots before instruction simulation
+        final List<LocalVarScope> localVarScopes = new ArrayList<>();
+        for (final LocalVariable rawLv : rawLocalVars) {
+            final String name = rawLv.name().stringValue();
+            final int slotIdx = rawLv.slot();
+            final String key = name + "#" + slotIdx;
+            final Signature sig = typeSignatures.get(key);
+            final JavaType baseType = sig != null ? fromSignature(sig) : typeOf(rawLv.typeSymbol());
+
+            final PinnedLocalSlot existing = Util.getAt(pinnedSlots, slotIdx);
+            final PinnedLocalSlot slot;
+            if (existing != null && name.equals(existing.name())
+                    && existing.type().typeKind().asLoadable() == baseType.typeKind().asLoadable()) {
+                slot = existing;
+            } else {
+                slot = createPinnedSlotWithAnnotations(slotIdx, baseType, name, slotTypeAnnotations);
+                if (existing == null) {
+                    Util.setAt(pinnedSlots, slotIdx, slot);
+                }
+                body.registerSlot(slot);
+            }
+
+            final int startBci;
+            final int endBci;
+            final int startChunkIdx;
+            final int endChunkIdx;
+            if (codeAttr != null) {
+                startBci = codeAttr.labelToBci(rawLv.startScope());
+                endBci = codeAttr.labelToBci(rawLv.endScope());
+                startChunkIdx = -1;
+                endChunkIdx = -1;
+            } else {
+                startBci = -1;
+                endBci = -1;
+                startChunkIdx = labelToChunkIdx.getOrDefault(rawLv.startScope(), Integer.valueOf(0)).intValue();
+                endChunkIdx = labelToChunkIdx.getOrDefault(rawLv.endScope(), Integer.valueOf(chunks.size())).intValue();
+            }
+            localVarScopes.add(new LocalVarScope(slot, slotIdx, startBci, endBci, startChunkIdx, endChunkIdx));
+            for (final BlockParseChunk chunk : chunks) {
+                if (scopeAppliesToChunk(chunk, codeAttr != null, startBci, endBci, startChunkIdx, endChunkIdx)) {
+                    chunk.localScopes.add(slot);
                 }
             }
         }
 
-        final BlockRef defaultBlockRef = chunks.getFirst().builder.ref();
+        // Seed CFG worklist and setup exception handlers
+        final List<List<JavaType>> entryStackTypes = new ArrayList<>(Collections.nCopies(chunks.size(), null));
+        final ArrayDeque<Integer> worklist = new ArrayDeque<>();
+        final boolean[] inWorklist = new boolean[chunks.size()];
+        if (!chunks.isEmpty()) {
+            entryStackTypes.set(0, List.of());
+            worklist.add(Integer.valueOf(0));
+            inWorklist[0] = true;
+        }
 
-        // Setup exception handlers on chunks and handler stack slots
         for (final ExceptionCatch ec : codeModel.exceptionHandlers()) {
             final Label tryStart = ec.tryStart();
             final Label tryEnd = ec.tryEnd();
             final Label handler = ec.handler();
             final ClassDesc catchType = ec.catchType().map(ClassEntry::asSymbol).orElse(null);
 
-            final BlockRef handlerRef = labelToBlockRef.get(handler);
-            if (handlerRef != null) {
-                final BasicBlock.Builder handlerBuilder = labelToBlockBuilder.get(handler);
-                if (handlerBuilder != null) {
-                    handlerBuilder.stackSlot(StackSlot.of(0), catchType != null ? typeOf(catchType) : JavaTypes.JT_THROWABLE);
+            final Integer handlerIdxObj = labelToChunkIdx.get(handler);
+            if (handlerIdxObj == null) {
+                throw new UnresolvedTargetException("Unresolved exception handler label: " + handler);
+            }
+            final int handlerIdx = handlerIdxObj.intValue();
+            final BlockRef handlerRef = chunks.get(handlerIdx).builder.ref();
+            final JavaType exType = catchType != null ? typeOf(catchType) : JavaTypes.JT_THROWABLE;
+            propagateStackTypes(handlerIdx, List.of(exType), entryStackTypes, worklist, inWorklist);
+
+            if (codeAttr != null) {
+                final int startBci = codeAttr.labelToBci(tryStart);
+                final int endBci = codeAttr.labelToBci(tryEnd);
+                if (startBci >= 0 && endBci >= 0) {
+                    for (final BlockParseChunk chunk : chunks) {
+                        if (chunk.hasInstruction && chunk.startBci >= startBci && chunk.endBci <= endBci) {
+                            chunk.builder.onException(catchType, handlerRef);
+                        }
+                    }
                 }
-
-                final int startBci = codeAttr != null ? codeAttr.labelToBci(tryStart) : 0;
-                final int endBci = codeAttr != null ? codeAttr.labelToBci(tryEnd) : Integer.MAX_VALUE;
-
-                for (final BlockParseChunk chunk : chunks) {
-                    if (chunk.startBci >= startBci && chunk.endBci <= endBci && !chunk.elements.isEmpty()) {
-                        chunk.builder.onException(catchType, handlerRef);
+            } else {
+                final int startIdx = labelToChunkIdx.getOrDefault(tryStart, Integer.valueOf(0)).intValue();
+                final int endIdx = labelToChunkIdx.getOrDefault(tryEnd, Integer.valueOf(chunks.size())).intValue();
+                for (int i = startIdx; i < endIdx && i < chunks.size(); i++) {
+                    if (chunks.get(i).hasInstruction) {
+                        chunks.get(i).builder.onException(catchType, handlerRef);
                     }
                 }
             }
         }
 
-        // Pass 2: Execute symbolic evaluation stack simulation per block
+        // Pass 2: Worklist-driven CFG symbolic evaluation stack simulation
         final ArrayDeque<Node> stack = new ArrayDeque<>();
         final List<Node> localValues = new ArrayList<>();
-
-        // Initialize locals for entry block
         for (final LocalSlotNode formal : body.startNode().formalParameters()) {
             if (formal.slot() instanceof PinnedLocalSlot p) {
                 Util.setAt(localValues, p.physicalIndex(), formal);
             }
         }
 
-        final List<LocalVariable> rawLocalVars = new ArrayList<>();
-        final List<LocalVariableType> rawLocalVarTypes = new ArrayList<>();
-
-        for (int cIdx = 0; cIdx < chunks.size(); cIdx++) {
+        while (!worklist.isEmpty()) {
+            final int cIdx = worklist.poll().intValue();
+            inWorklist[cIdx] = false;
             final BlockParseChunk chunk = chunks.get(cIdx);
-            if (chunk.elements.isEmpty() && chunk.labels.isEmpty() && chunks.size() > 1) {
-                continue;
-            }
             final BasicBlock.Builder builder = chunk.builder;
+            builder.clearForResimulation();
+
+            for (final PinnedLocalSlot scopedSlot : chunk.localScopes) {
+                builder.declareLocal(scopedSlot);
+            }
+
             final BlockParseChunk nextChunk = cIdx + 1 < chunks.size() ? chunks.get(cIdx + 1) : null;
             final BlockRef nextBlockRef = nextChunk != null ? nextChunk.builder.ref() : null;
-            final BasicBlock.Builder nextBlockBuilder = nextChunk != null ? nextChunk.builder : null;
+            final int nextChunkIdx = nextChunk != null ? cIdx + 1 : -1;
             int currentLine = -1;
 
             stack.clear();
-            for (int s = 0; s < chunk.builder.stackSlots().size(); s++) {
-                final StackSlot slot = StackSlot.of(s);
-                final StackSlotNode slotNode = chunk.builder.stackSlots().get(slot);
-                if (slotNode != null) {
+            final List<JavaType> entryTypes = entryStackTypes.get(cIdx);
+            if (entryTypes != null) {
+                for (int s = 0; s < entryTypes.size(); s++) {
+                    final StackSlot slot = StackSlot.of(s);
+                    final StackSlotNode slotNode = new StackSlotNode(Location.NONE, slot, entryTypes.get(s));
+                    builder.stackSlot(slotNode);
                     stack.push(slotNode);
                 }
             }
 
             for (final CodeElement el : chunk.elements) {
-                switch (el) {
-                    case LineNumber ln -> currentLine = ln.line();
-                    case LocalVariable lv -> rawLocalVars.add(lv);
-                    case LocalVariableType lvt -> rawLocalVarTypes.add(lvt);
-                    case Instruction inst -> {
-                        final Location loc = Location.ofLine(-1, currentLine);
-                        simulateInstruction(inst, loc, stack, localValues, builder, pinnedSlots, slotTypeAnnotations, body,
-                                labelToBlockRef, labelToBlockBuilder, defaultBlockRef, nextBlockRef, nextBlockBuilder);
-                    }
-                    default -> {
-                    }
+                if (el instanceof LineNumber ln) {
+                    currentLine = ln.line();
+                } else if (el instanceof Instruction inst) {
+                    final Location loc = Location.ofLine(-1, currentLine);
+                    simulateInstruction(inst, loc, stack, localValues, builder, chunk, localVarScopes, pinnedSlots,
+                            slotTypeAnnotations, body, labelToBlockRef, labelToChunkIdx, nextBlockRef, nextChunkIdx,
+                            entryStackTypes, worklist, inWorklist);
                 }
             }
 
             // Propagate fallthrough stack arguments to consecutive block when not terminated
-            if (nextBlockBuilder != null && !stack.isEmpty()) {
+            if (nextChunk != null) {
                 final CodeElement lastEl = !chunk.elements.isEmpty() ? chunk.elements.getLast() : null;
                 if (!(lastEl instanceof Instruction lastInst && isTerminalInstruction(lastInst))) {
-                    final Map<StackSlot, Node> fallthroughArgs = stackToTargetArgs(stack);
-                    for (final Map.Entry<StackSlot, Node> entry : fallthroughArgs.entrySet()) {
-                        nextBlockBuilder.stackSlot(entry.getKey(), entry.getValue().type());
-                        if (entry.getValue() instanceof InstructionNode instNode
-                                && !builder.instructions().contains(instNode)) {
-                            builder.append(instNode);
+                    final List<JavaType> outgoingTypes = stackTypesBottomToTop(stack);
+                    propagateStackTypes(nextChunkIdx, outgoingTypes, entryStackTypes, worklist, inWorklist);
+                    if (!stack.isEmpty()) {
+                        final Map<StackSlot, Node> fallthroughArgs = stackToTargetArgs(stack);
+                        for (final Node arg : fallthroughArgs.values()) {
+                            if (arg instanceof InstructionNode instNode && !builder.instructions().contains(instNode)) {
+                                builder.append(instNode);
+                            }
                         }
                     }
                 }
             }
         }
 
-        // Parse local variables into block-active local slots
-        if (retainLocalVariables) {
-            final Map<String, Signature> typeSignatures = new HashMap<>();
-            for (final LocalVariableType lvt : rawLocalVarTypes) {
-                typeSignatures.put(lvt.name().stringValue() + "#" + lvt.slot(), lvt.signatureSymbol());
-            }
-
-            for (final LocalVariable rawLv : rawLocalVars) {
-                final String name = rawLv.name().stringValue();
-                final int slotIdx = rawLv.slot();
-                final String key = name + "#" + slotIdx;
-                final Signature sig = typeSignatures.get(key);
-                final JavaType baseType = sig != null ? fromSignature(sig) : typeOf(rawLv.typeSymbol());
-                final PinnedLocalSlot slot = getOrCreatePinnedSlot(pinnedSlots, slotIdx,
-                        () -> createPinnedSlotWithAnnotations(slotIdx, baseType, name, slotTypeAnnotations), body);
-                final int startBci = codeAttr != null ? codeAttr.labelToBci(rawLv.startScope()) : 0;
-                final int endBci = codeAttr != null ? codeAttr.labelToBci(rawLv.endScope()) : Integer.MAX_VALUE;
-                for (final BlockParseChunk chunk : chunks) {
-                    if (chunk.startBci >= startBci && chunk.endBci <= endBci
-                            && (!chunk.elements.isEmpty() || !chunk.labels.isEmpty())) {
-                        chunk.builder.declareLocal(slot);
-                    }
-                }
-            }
-        }
-
         // Build finalized basic blocks and add to MethodBody
-        for (final BlockParseChunk chunk : chunks) {
-            if (!chunk.elements.isEmpty() || !chunk.labels.isEmpty() || chunks.size() == 1) {
-                final BasicBlock finalBlock = chunk.builder.build();
-                body.addBlock(finalBlock);
+        for (int cIdx = 0; cIdx < chunks.size(); cIdx++) {
+            final BlockParseChunk chunk = chunks.get(cIdx);
+            if (chunk.hasInstruction || entryStackTypes.get(cIdx) != null || chunks.size() == 1) {
+                body.addBlock(chunk.builder.build());
             }
         }
 
         return body;
+    }
+
+    private static LocalVariable findPrimaryLocalVar(final List<LocalVariable> rawLocalVars, final int slotIdx,
+            final CodeAttribute codeAttr) {
+        LocalVariable best = null;
+        int bestStartBci = Integer.MAX_VALUE;
+        for (final LocalVariable lv : rawLocalVars) {
+            if (lv.slot() == slotIdx) {
+                final int bci = codeAttr != null ? Math.max(0, codeAttr.labelToBci(lv.startScope())) : 0;
+                if (best == null || bci < bestStartBci) {
+                    best = lv;
+                    bestStartBci = bci;
+                }
+            }
+        }
+        return best;
+    }
+
+    private static boolean scopeAppliesToChunk(final BlockParseChunk chunk, final boolean hasCodeAttr,
+            final int startBci, final int endBci, final int startChunkIdx, final int endChunkIdx) {
+        if (!chunk.hasInstruction && chunk.labels.isEmpty()) {
+            return false;
+        }
+        if (hasCodeAttr) {
+            return startBci >= 0 && endBci >= 0 && chunk.startBci >= startBci && chunk.endBci <= endBci;
+        }
+        return chunk.chunkIndex >= startChunkIdx && chunk.chunkIndex < endChunkIdx;
+    }
+
+    private static List<JavaType> stackTypesBottomToTop(final Deque<Node> stack) {
+        if (stack.isEmpty()) {
+            return List.of();
+        }
+        final List<JavaType> types = new ArrayList<>(stack.size());
+        final Iterator<Node> it = stack.descendingIterator();
+        while (it.hasNext()) {
+            types.add(it.next().type());
+        }
+        return types;
+    }
+
+    private static void propagateStackTypes(final int targetChunkIdx, final List<JavaType> incomingTypes,
+            final List<List<JavaType>> entryStackTypes, final ArrayDeque<Integer> worklist, final boolean[] inWorklist) {
+        if (targetChunkIdx < 0 || targetChunkIdx >= entryStackTypes.size()) {
+            return;
+        }
+        final List<JavaType> existing = entryStackTypes.get(targetChunkIdx);
+        if (existing == null) {
+            entryStackTypes.set(targetChunkIdx, List.copyOf(incomingTypes));
+            if (!inWorklist[targetChunkIdx]) {
+                worklist.add(Integer.valueOf(targetChunkIdx));
+                inWorklist[targetChunkIdx] = true;
+            }
+            return;
+        }
+        final int count = Math.min(existing.size(), incomingTypes.size());
+        boolean changed = false;
+        final List<JavaType> merged = new ArrayList<>(existing);
+        for (int i = 0; i < count; i++) {
+            final JavaType oldType = existing.get(i);
+            final JavaType newType = mergeTypes(oldType, incomingTypes.get(i));
+            if (!newType.equals(oldType)) {
+                merged.set(i, newType);
+                changed = true;
+            }
+        }
+        if (changed) {
+            entryStackTypes.set(targetChunkIdx, List.copyOf(merged));
+            if (!inWorklist[targetChunkIdx]) {
+                worklist.add(Integer.valueOf(targetChunkIdx));
+                inWorklist[targetChunkIdx] = true;
+            }
+        }
+    }
+
+    private static JavaType mergeTypes(final JavaType a, final JavaType b) {
+        if (a.equals(b)) {
+            return a;
+        }
+        if (a.isNull() && b.isReference()) {
+            return b;
+        }
+        if (b.isNull() && a.isReference()) {
+            return a;
+        }
+        if (a instanceof JavaType.Array arrA && b instanceof JavaType.Array arrB) {
+            if (arrA.componentType().isReference() && arrB.componentType().isReference()) {
+                return mergeTypes(arrA.componentType(), arrB.componentType()).arrayType();
+            }
+            return JavaTypes.JT_OBJECT;
+        }
+        if (a.isReference() && b.isReference()) {
+            if (Util.descEquals(a.classDesc(), b.classDesc())) {
+                return JavaType.of(a.classDesc());
+            }
+            return JavaTypes.JT_OBJECT;
+        }
+        if (a.isPrimitive() && b.isPrimitive() && a.typeKind().asLoadable() == b.typeKind().asLoadable()) {
+            return Util.defaultTypeFor(a.typeKind().asLoadable());
+        }
+        return JavaTypes.JT_TOP;
     }
 
     /// Writes a [MethodBody] into a classfile [CodeBuilder] using this session.
@@ -754,40 +946,42 @@ public final class SimpleIR {
     /// @param stack the symbolic operand stack
     /// @param localValues the current local slot value list
     /// @param builder the basic block builder
+    /// @param chunk the current block parse chunk
+    /// @param localVarScopes the pre-collected local variable scopes
     /// @param pinnedSlots the registered pinned local slots indexed by physical index
     /// @param slotTypeAnnotations the slot type annotations list
     /// @param body the method body
     /// @param labelToBlockRef the label-to-block-ref mapping
-    /// @param labelToBlockBuilder the label-to-builder mapping
-    /// @param defaultBlockRef the default block reference target
+    /// @param labelToChunkIdx the label-to-chunk-index mapping
     /// @param nextBlockRef the next consecutive block reference target
-    /// @param nextBlockBuilder the next consecutive block builder
+    /// @param nextChunkIdx the next consecutive chunk index, or -1 if none
+    /// @param entryStackTypes the CFG worklist entry stack types per chunk
+    /// @param worklist the CFG worklist queue
+    /// @param inWorklist membership flags for {@code worklist}
     private static void simulateInstruction(final Instruction inst, final Location loc,
             final ArrayDeque<Node> stack, final List<Node> localValues,
-            final BasicBlock.Builder builder, final List<PinnedLocalSlot> pinnedSlots,
+            final BasicBlock.Builder builder, final BlockParseChunk chunk,
+            final List<LocalVarScope> localVarScopes, final List<PinnedLocalSlot> pinnedSlots,
             final List<List<TypeAnnotationEntry>> slotTypeAnnotations,
             final MethodBody body, final Map<Label, BlockRef> labelToBlockRef,
-            final Map<Label, BasicBlock.Builder> labelToBlockBuilder,
-            final BlockRef defaultBlockRef, final BlockRef nextBlockRef,
-            final BasicBlock.Builder nextBlockBuilder) {
+            final Map<Label, Integer> labelToChunkIdx, final BlockRef nextBlockRef, final int nextChunkIdx,
+            final List<List<JavaType>> entryStackTypes, final ArrayDeque<Integer> worklist,
+            final boolean[] inWorklist) {
 
         switch (inst) {
             case LoadInstruction li -> {
                 final int slotIdx = li.slot();
-                final PinnedLocalSlot slot = getOrCreatePinnedSlot(pinnedSlots, slotIdx,
-                        () -> createPinnedSlotWithAnnotations(slotIdx, Util.defaultTypeFor(li.typeKind()), "var" + slotIdx,
-                                slotTypeAnnotations),
-                        body);
+                final PinnedLocalSlot slot = resolveLocalSlot(chunk, localVarScopes, pinnedSlots, slotIdx,
+                        li.typeKind(), false, slotTypeAnnotations, body);
                 builder.declareLocal(slot);
                 final LoadInstructionNode node = new LoadInstructionNode(loc, li.opcode(), slot);
+                builder.append(node);
                 stack.push(node);
             }
             case StoreInstruction si -> {
                 final int slotIdx = si.slot();
-                final PinnedLocalSlot slot = getOrCreatePinnedSlot(pinnedSlots, slotIdx,
-                        () -> createPinnedSlotWithAnnotations(slotIdx, Util.defaultTypeFor(si.typeKind()), "var" + slotIdx,
-                                slotTypeAnnotations),
-                        body);
+                final PinnedLocalSlot slot = resolveLocalSlot(chunk, localVarScopes, pinnedSlots, slotIdx,
+                        si.typeKind(), true, slotTypeAnnotations, body);
                 builder.declareLocal(slot);
                 final Node val = popStack(stack, si.opcode(), loc);
                 final StoreInstructionNode node = new StoreInstructionNode(loc, si.opcode(), slot, val);
@@ -796,31 +990,33 @@ public final class SimpleIR {
             }
             case IncrementInstruction ii -> {
                 final int slotIdx = ii.slot();
-                final PinnedLocalSlot slot = getOrCreatePinnedSlot(pinnedSlots, slotIdx,
-                        () -> createPinnedSlotWithAnnotations(slotIdx, JavaTypes.JT_INT, "var" + slotIdx,
-                                slotTypeAnnotations),
-                        body);
+                final PinnedLocalSlot slot = resolveLocalSlot(chunk, localVarScopes, pinnedSlots, slotIdx,
+                        TypeKind.INT, false, slotTypeAnnotations, body);
                 builder.declareLocal(slot);
                 final IncrementInstructionNode node = new IncrementInstructionNode(loc, slot, ii.constant());
                 builder.append(node);
             }
             case ConstantInstruction ci -> {
-                final ConstantInstructionNode node = new ConstantInstructionNode(loc, ci.opcode(), ci.constantValue());
+                final java.lang.constant.ConstantDesc val = ci.opcode() == Opcode.ACONST_NULL ? null : ci.constantValue();
+                final ConstantInstructionNode node = new ConstantInstructionNode(loc, ci.opcode(), val);
                 stack.push(node);
             }
             case OperatorInstruction oi -> {
                 if (oi.opcode() == Opcode.ARRAYLENGTH) {
                     final Node array = popStack(stack, Opcode.ARRAYLENGTH, loc);
                     final ArrayLengthInstructionNode node = new ArrayLengthInstructionNode(loc, array);
+                    builder.append(node);
                     stack.push(node);
                 } else if (isBinaryOpcode(oi.opcode())) {
                     final Node right = popStack(stack, oi.opcode(), loc);
                     final Node left = popStack(stack, oi.opcode(), loc);
                     final BinaryOperatorInstructionNode node = new BinaryOperatorInstructionNode(loc, oi.opcode(), left, right);
+                    builder.append(node);
                     stack.push(node);
                 } else {
                     final Node operand = popStack(stack, oi.opcode(), loc);
                     final UnaryOperatorInstructionNode node = new UnaryOperatorInstructionNode(loc, oi.opcode(), operand);
+                    builder.append(node);
                     stack.push(node);
                 }
             }
@@ -828,12 +1024,14 @@ public final class SimpleIR {
                 final Node operand = popStack(stack, ci.opcode(), loc);
                 final ConvertInstructionNode node = new ConvertInstructionNode(loc, ci.opcode(), ci.fromType(), ci.toType(),
                         operand);
+                builder.append(node);
                 stack.push(node);
             }
             case ArrayLoadInstruction ali -> {
                 final Node index = popStack(stack, ali.opcode(), loc);
                 final Node array = popStack(stack, ali.opcode(), loc);
                 final ArrayLoadInstructionNode node = new ArrayLoadInstructionNode(loc, ali.opcode(), array, index);
+                builder.append(node);
                 stack.push(node);
             }
             case ArrayStoreInstruction asi -> {
@@ -848,16 +1046,19 @@ public final class SimpleIR {
                 final ClassDesc classDesc = noi.className().asSymbol();
                 final JavaType uninitType = JavaType.ofUninitialized(classDesc, null, null);
                 final NewObjectInstructionNode node = new NewObjectInstructionNode(loc, uninitType);
+                builder.append(node);
                 stack.push(node);
             }
             case NewPrimitiveArrayInstruction npai -> {
                 final Node len = popStack(stack, npai.opcode(), loc);
                 final NewArrayInstructionNode node = new NewArrayInstructionNode(loc, npai.typeKind(), len);
+                builder.append(node);
                 stack.push(node);
             }
             case NewReferenceArrayInstruction nrai -> {
                 final Node len = popStack(stack, nrai.opcode(), loc);
                 final NewArrayInstructionNode node = new NewArrayInstructionNode(loc, nrai.componentType().asSymbol(), len);
+                builder.append(node);
                 stack.push(node);
             }
             case NewMultiArrayInstruction nmai -> {
@@ -869,12 +1070,14 @@ public final class SimpleIR {
                 final NewMultiArrayInstructionNode node = new NewMultiArrayInstructionNode(loc, nmai.arrayType().asSymbol(),
                         dims,
                         dimNodes);
+                builder.append(node);
                 stack.push(node);
             }
             case TypeCheckInstruction tci -> {
                 final Node target = popStack(stack, tci.opcode(), loc);
                 final TypeCheckInstructionNode node = new TypeCheckInstructionNode(loc, tci.opcode(), tci.type().asSymbol(),
                         target);
+                builder.append(node);
                 stack.push(node);
             }
             case FieldInstruction fi -> {
@@ -884,19 +1087,19 @@ public final class SimpleIR {
                 if (fi.opcode() == Opcode.GETFIELD) {
                     final Node receiver = popStack(stack, fi.opcode(), loc);
                     final FieldInstructionNode node = new FieldInstructionNode(loc, fi.opcode(), owner, name, fieldType,
-                            receiver,
-                            null);
+                            receiver, null);
+                    builder.append(node);
                     stack.push(node);
                 } else if (fi.opcode() == Opcode.GETSTATIC) {
                     final FieldInstructionNode node = new FieldInstructionNode(loc, fi.opcode(), owner, name, fieldType, null,
                             null);
+                    builder.append(node);
                     stack.push(node);
                 } else if (fi.opcode() == Opcode.PUTFIELD) {
                     final Node val = popStack(stack, fi.opcode(), loc);
                     final Node receiver = popStack(stack, fi.opcode(), loc);
                     final FieldInstructionNode node = new FieldInstructionNode(loc, fi.opcode(), owner, name, fieldType,
-                            receiver,
-                            val);
+                            receiver, val);
                     builder.append(node);
                 } else if (fi.opcode() == Opcode.PUTSTATIC) {
                     final Node val = popStack(stack, fi.opcode(), loc);
@@ -927,6 +1130,7 @@ public final class SimpleIR {
                 } else if (methodType.returnType().descriptorString().equals("V")) {
                     builder.append(node);
                 } else {
+                    builder.append(node);
                     stack.push(node);
                 }
             }
@@ -942,9 +1146,8 @@ public final class SimpleIR {
                 }
                 final InvokeDynamicInstructionNode node = new InvokeDynamicInstructionNode(loc, name, methodType, bsm, bsmArgs,
                         args);
-                if (methodType.returnType().descriptorString().equals("V")) {
-                    builder.append(node);
-                } else {
+                builder.append(node);
+                if (!methodType.returnType().descriptorString().equals("V")) {
                     stack.push(node);
                 }
             }
@@ -964,102 +1167,104 @@ public final class SimpleIR {
             }
             case BranchInstruction bi -> {
                 if (bi.opcode() == Opcode.GOTO || bi.opcode() == Opcode.GOTO_W) {
-                    final BlockRef targetRef = labelToBlockRef.getOrDefault(bi.target(), defaultBlockRef);
+                    final BlockRef targetRef = requireTargetBlockRef(bi.target(), labelToBlockRef);
+                    final int targetChunkIdx = labelToChunkIdx.get(bi.target()).intValue();
                     final Map<StackSlot, Node> targetArgs = stackToTargetArgs(stack);
-                    final BasicBlock.Builder targetBuilder = labelToBlockBuilder.get(bi.target());
-                    if (targetBuilder != null) {
-                        for (final Map.Entry<StackSlot, Node> entry : targetArgs.entrySet()) {
-                            targetBuilder.stackSlot(entry.getKey(), entry.getValue().type());
-                        }
-                    }
+                    propagateStackTypes(targetChunkIdx, stackTypesBottomToTop(stack), entryStackTypes, worklist, inWorklist);
                     builder.append(new GotoInstructionNode(loc, bi.opcode(), targetRef, targetArgs));
-                } else if (isTwoOperandBranch(bi.opcode())) {
-                    final Node right = popStack(stack, bi.opcode(), loc);
-                    final Node left = popStack(stack, bi.opcode(), loc);
-                    final BlockRef targetRef = labelToBlockRef.getOrDefault(bi.target(), defaultBlockRef);
-                    final Map<StackSlot, Node> targetArgs = stackToTargetArgs(stack);
-                    final BasicBlock.Builder targetBuilder = labelToBlockBuilder.get(bi.target());
-                    if (targetBuilder != null) {
-                        for (final Map.Entry<StackSlot, Node> entry : targetArgs.entrySet()) {
-                            targetBuilder.stackSlot(entry.getKey(), entry.getValue().type());
-                        }
-                    }
-                    if (nextBlockBuilder != null) {
-                        for (final Map.Entry<StackSlot, Node> entry : targetArgs.entrySet()) {
-                            nextBlockBuilder.stackSlot(entry.getKey(), entry.getValue().type());
-                        }
-                    }
-                    builder.append(new BranchInstructionNode(loc, bi.opcode(), left, right, targetRef, targetArgs, nextBlockRef,
-                            targetArgs));
                 } else {
-                    final Node cond = popStack(stack, bi.opcode(), loc);
-                    final BlockRef targetRef = labelToBlockRef.getOrDefault(bi.target(), defaultBlockRef);
+                    final Node right = isTwoOperandBranch(bi.opcode()) ? popStack(stack, bi.opcode(), loc) : null;
+                    final Node left = popStack(stack, bi.opcode(), loc);
+                    final BlockRef targetRef = requireTargetBlockRef(bi.target(), labelToBlockRef);
+                    final int targetChunkIdx = labelToChunkIdx.get(bi.target()).intValue();
                     final Map<StackSlot, Node> targetArgs = stackToTargetArgs(stack);
-                    final BasicBlock.Builder targetBuilder = labelToBlockBuilder.get(bi.target());
-                    if (targetBuilder != null) {
-                        for (final Map.Entry<StackSlot, Node> entry : targetArgs.entrySet()) {
-                            targetBuilder.stackSlot(entry.getKey(), entry.getValue().type());
-                        }
+                    final List<JavaType> outgoingTypes = stackTypesBottomToTop(stack);
+                    propagateStackTypes(targetChunkIdx, outgoingTypes, entryStackTypes, worklist, inWorklist);
+                    if (nextChunkIdx >= 0) {
+                        propagateStackTypes(nextChunkIdx, outgoingTypes, entryStackTypes, worklist, inWorklist);
                     }
-                    if (nextBlockBuilder != null) {
-                        for (final Map.Entry<StackSlot, Node> entry : targetArgs.entrySet()) {
-                            nextBlockBuilder.stackSlot(entry.getKey(), entry.getValue().type());
-                        }
-                    }
-                    builder.append(new BranchInstructionNode(loc, bi.opcode(), cond, targetRef, targetArgs, nextBlockRef,
-                            targetArgs));
+                    builder.append(new BranchInstructionNode(loc, bi.opcode(), left, right, targetRef, targetArgs,
+                            nextBlockRef, targetArgs));
                 }
             }
             case TableSwitchInstruction tsi -> {
                 final Node key = popStack(stack, tsi.opcode(), loc);
-                final BlockRef defRef = labelToBlockRef.getOrDefault(tsi.defaultTarget(), defaultBlockRef);
+                final BlockRef defRef = requireTargetBlockRef(tsi.defaultTarget(), labelToBlockRef);
+                final int defChunkIdx = labelToChunkIdx.get(tsi.defaultTarget()).intValue();
                 final Map<StackSlot, Node> defArgs = stackToTargetArgs(stack);
-                final BasicBlock.Builder defBuilder = labelToBlockBuilder.get(tsi.defaultTarget());
-                if (defBuilder != null) {
-                    for (final Map.Entry<StackSlot, Node> entry : defArgs.entrySet()) {
-                        defBuilder.stackSlot(entry.getKey(), entry.getValue().type());
-                    }
-                }
+                final List<JavaType> outgoingTypes = stackTypesBottomToTop(stack);
+                propagateStackTypes(defChunkIdx, outgoingTypes, entryStackTypes, worklist, inWorklist);
                 final List<SwitchCase> cases = new ArrayList<>();
                 for (final java.lang.classfile.instruction.SwitchCase sc : tsi.cases()) {
-                    final BlockRef caseRef = labelToBlockRef.getOrDefault(sc.target(), defaultBlockRef);
+                    final BlockRef caseRef = requireTargetBlockRef(sc.target(), labelToBlockRef);
+                    final int caseChunkIdx = labelToChunkIdx.get(sc.target()).intValue();
                     cases.add(new SwitchCase(sc.caseValue(), caseRef, defArgs));
-                    final BasicBlock.Builder caseBuilder = labelToBlockBuilder.get(sc.target());
-                    if (caseBuilder != null) {
-                        for (final Map.Entry<StackSlot, Node> entry : defArgs.entrySet()) {
-                            caseBuilder.stackSlot(entry.getKey(), entry.getValue().type());
-                        }
-                    }
+                    propagateStackTypes(caseChunkIdx, outgoingTypes, entryStackTypes, worklist, inWorklist);
                 }
                 builder.append(
                         new TableSwitchInstructionNode(loc, key, tsi.lowValue(), tsi.highValue(), defRef, defArgs, cases));
             }
             case LookupSwitchInstruction lsi -> {
                 final Node key = popStack(stack, lsi.opcode(), loc);
-                final BlockRef defRef = labelToBlockRef.getOrDefault(lsi.defaultTarget(), defaultBlockRef);
+                final BlockRef defRef = requireTargetBlockRef(lsi.defaultTarget(), labelToBlockRef);
+                final int defChunkIdx = labelToChunkIdx.get(lsi.defaultTarget()).intValue();
                 final Map<StackSlot, Node> defArgs = stackToTargetArgs(stack);
-                final BasicBlock.Builder defBuilder = labelToBlockBuilder.get(lsi.defaultTarget());
-                if (defBuilder != null) {
-                    for (final Map.Entry<StackSlot, Node> entry : defArgs.entrySet()) {
-                        defBuilder.stackSlot(entry.getKey(), entry.getValue().type());
-                    }
-                }
+                final List<JavaType> outgoingTypes = stackTypesBottomToTop(stack);
+                propagateStackTypes(defChunkIdx, outgoingTypes, entryStackTypes, worklist, inWorklist);
                 final List<SwitchCase> cases = new ArrayList<>();
                 for (final java.lang.classfile.instruction.SwitchCase sc : lsi.cases()) {
-                    final BlockRef caseRef = labelToBlockRef.getOrDefault(sc.target(), defaultBlockRef);
+                    final BlockRef caseRef = requireTargetBlockRef(sc.target(), labelToBlockRef);
+                    final int caseChunkIdx = labelToChunkIdx.get(sc.target()).intValue();
                     cases.add(new SwitchCase(sc.caseValue(), caseRef, defArgs));
-                    final BasicBlock.Builder caseBuilder = labelToBlockBuilder.get(sc.target());
-                    if (caseBuilder != null) {
-                        for (final Map.Entry<StackSlot, Node> entry : defArgs.entrySet()) {
-                            caseBuilder.stackSlot(entry.getKey(), entry.getValue().type());
-                        }
-                    }
+                    propagateStackTypes(caseChunkIdx, outgoingTypes, entryStackTypes, worklist, inWorklist);
                 }
                 builder.append(new LookupSwitchInstructionNode(loc, key, defRef, defArgs, cases));
             }
             default -> {
             }
         }
+    }
+
+    private static BlockRef requireTargetBlockRef(final Label target, final Map<Label, BlockRef> labelToBlockRef) {
+        final BlockRef ref = labelToBlockRef.get(target);
+        if (ref == null) {
+            throw new UnresolvedTargetException("Unresolved target label in bytecode: " + target);
+        }
+        return ref;
+    }
+
+    private static PinnedLocalSlot resolveLocalSlot(final BlockParseChunk chunk, final List<LocalVarScope> scopes,
+            final List<PinnedLocalSlot> pinnedSlots, final int slotIdx, final TypeKind kind, final boolean isStore,
+            final List<List<TypeAnnotationEntry>> slotTypeAnnotations, final MethodBody body) {
+        final TypeKind loadable = kind.asLoadable();
+        for (final PinnedLocalSlot s : chunk.localScopes) {
+            if (s.physicalIndex() == slotIdx && s.typeKind().asLoadable() == loadable) {
+                return s;
+            }
+        }
+        if (isStore) {
+            for (final LocalVarScope scope : scopes) {
+                if (scope.slotIdx == slotIdx && scope.slot.typeKind().asLoadable() == loadable
+                        && (scope.startBci == chunk.endBci || scope.startChunkIdx == chunk.chunkIndex + 1)) {
+                    return scope.slot;
+                }
+            }
+        }
+        PinnedLocalSlot uniqueMatch = null;
+        int matchCount = 0;
+        for (final LocalVarScope scope : scopes) {
+            if (scope.slotIdx == slotIdx && scope.slot.typeKind().asLoadable() == loadable) {
+                uniqueMatch = scope.slot;
+                matchCount++;
+            }
+        }
+        if (matchCount == 1) {
+            return uniqueMatch;
+        }
+        return getOrCreatePinnedSlot(pinnedSlots, slotIdx,
+                () -> createPinnedSlotWithAnnotations(slotIdx, Util.defaultTypeFor(kind), "var" + slotIdx,
+                        slotTypeAnnotations),
+                body);
     }
 
     /// Handles stack manipulation instructions (dup, pop, swap) symbolically and strictly.
@@ -1287,9 +1492,12 @@ public final class SimpleIR {
     ///
     /// @param inst the instruction to test
     private static boolean isTerminalInstruction(final Instruction inst) {
+        if (inst instanceof BranchInstruction) {
+            return true;
+        }
         final Opcode op = inst.opcode();
         return switch (op) {
-            case GOTO, GOTO_W, RETURN, IRETURN, LRETURN, FRETURN, DRETURN, ARETURN, ATHROW, TABLESWITCH, LOOKUPSWITCH -> true;
+            case RETURN, IRETURN, LRETURN, FRETURN, DRETURN, ARETURN, ATHROW, TABLESWITCH, LOOKUPSWITCH -> true;
             default -> false;
         };
     }
@@ -2389,10 +2597,17 @@ public final class SimpleIR {
         return created;
     }
 
+    private record LocalVarScope(PinnedLocalSlot slot, int slotIdx, int startBci, int endBci,
+            int startChunkIdx, int endChunkIdx) {
+    }
+
     /// Internal structure representing a partitioned slice of classfile code elements corresponding to a basic block.
     private static final class BlockParseChunk {
         /// The basic block builder for this chunk.
         final BasicBlock.Builder builder;
+
+        /// The index of this chunk in the partitioned chunk list.
+        final int chunkIndex;
 
         /// The labels associated with the start of this chunk.
         final List<Label> labels = new ArrayList<>();
@@ -2400,20 +2615,28 @@ public final class SimpleIR {
         /// The code elements contained within this chunk.
         final List<CodeElement> elements = new ArrayList<>();
 
+        /// Local variable slots whose scope covers this chunk.
+        final List<PinnedLocalSlot> localScopes = new ArrayList<>();
+
+        /// Whether this chunk contains at least one bytecode instruction.
+        boolean hasInstruction;
+
         /// The minimum bytecode index (BCI) belonging to this chunk.
         int startBci;
 
         /// The maximum bytecode index (BCI) belonging to this chunk.
         int endBci;
 
-        /// Constructs a new parse chunk with the given block builder and initial BCI.
+        /// Constructs a new parse chunk with the given block builder, initial BCI, and chunk index.
         ///
         /// @param builder the block builder
         /// @param initialBci the initial bytecode index
-        BlockParseChunk(final BasicBlock.Builder builder, final int initialBci) {
+        /// @param chunkIndex the chunk index
+        BlockParseChunk(final BasicBlock.Builder builder, final int initialBci, final int chunkIndex) {
             this.builder = builder;
             this.startBci = initialBci;
             this.endBci = initialBci;
+            this.chunkIndex = chunkIndex;
         }
     }
 
