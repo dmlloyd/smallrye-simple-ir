@@ -11,6 +11,8 @@ import java.util.function.Function;
 import io.smallrye.common.constraint.Assert;
 
 /// An actual type argument for a formal type parameter in a parameterized type.
+///
+/// All {@code TypeArgument} instances are immutable and thread-safe, and may be freely shared across threads.
 public abstract sealed class TypeArgument {
 
     TypeArgument() {

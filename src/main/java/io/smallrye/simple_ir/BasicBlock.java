@@ -35,6 +35,9 @@ import io.smallrye.simple_ir.node.TypeCheckInstructionNode;
 import io.smallrye.simple_ir.type.JavaType;
 
 /// Represents an immutable basic block of instructions in the IR graph.
+///
+/// Built {@code BasicBlock} instances are immutable and thread-safe for concurrent reads, whereas
+/// [BasicBlock.Builder] instances are mutable and are not thread-safe.
 public final class BasicBlock {
     private final BlockRef ref;
     private final Set<LocalSlot> activeLocalSlots;

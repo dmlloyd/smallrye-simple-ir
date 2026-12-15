@@ -112,6 +112,10 @@ import io.smallrye.simple_ir.type.JavaTypes;
 ///
 /// An instance of {@code SimpleIR} maintains session-scoped caches for parsed Java types, signatures,
 /// and method descriptors, as well as class hierarchy resolution configuration.
+///
+/// {@code SimpleIR} instances are thread-safe and may be shared concurrently across threads, provided
+/// any configured [ClassHierarchyResolver] is also thread-safe. The [MethodBody] and [BasicBlock.Builder]
+/// objects produced or consumed by a session are mutable and are not thread-safe.
 public final class SimpleIR {
 
     /// The default global instance of {@code SimpleIR}.

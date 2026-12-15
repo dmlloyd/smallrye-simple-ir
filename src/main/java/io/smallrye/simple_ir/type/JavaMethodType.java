@@ -19,6 +19,8 @@ import io.smallrye.common.constraint.Assert;
 ///
 /// Contains the return type, formal parameter types, optional receiver type, declared exception types,
 /// and generic type parameters.
+///
+/// {@code JavaMethodType} instances are immutable and thread-safe, and may be freely shared across threads.
 public final class JavaMethodType {
 
     private final JavaType returnType;

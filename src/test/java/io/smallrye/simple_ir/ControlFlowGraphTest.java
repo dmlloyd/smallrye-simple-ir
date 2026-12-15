@@ -1,17 +1,23 @@
 package io.smallrye.simple_ir;
 
+import static java.lang.constant.ConstantDescs.CD_Exception;
+import static java.lang.constant.ConstantDescs.CD_void;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.lang.classfile.Opcode;
-import java.lang.constant.ClassDesc;
 import java.lang.constant.MethodTypeDesc;
 import java.util.List;
 
 import org.junit.jupiter.api.Test;
 
+import io.smallrye.simple_ir.node.ConstantInstructionNode;
 import io.smallrye.simple_ir.node.ConstantNode;
+import io.smallrye.simple_ir.node.ReturnInstructionNode;
+import io.smallrye.simple_ir.type.JavaMethodType;
+import io.smallrye.simple_ir.type.JavaTypes;
 
 /// Tests verifying the construction and successor/predecessor computation of [ControlFlowGraph].
 public final class ControlFlowGraphTest {
@@ -19,7 +25,7 @@ public final class ControlFlowGraphTest {
     /// Tests that a branching diamond pattern correctly connects CFG predecessors and successors.
     @Test
     public void testBranchDiamondCfg() {
-        final MethodBody body = MethodBody.create(MethodTypeDesc.of(ClassDesc.of("void")), 0);
+        final MethodBody body = MethodBody.create(MethodTypeDesc.of(CD_void), 0);
 
         final BlockRef mergeRef = body.newBlockRef();
         final BlockRef trueRef = body.newBlockRef();
@@ -54,7 +60,7 @@ public final class ControlFlowGraphTest {
     /// Tests that a cyclic loop correctly registers back-edge predecessors in the CFG.
     @Test
     public void testLoopCfg() {
-        final MethodBody body = MethodBody.create(MethodTypeDesc.of(ClassDesc.of("void")), 0);
+        final MethodBody body = MethodBody.create(MethodTypeDesc.of(CD_void), 0);
 
         final BlockRef exitRef = body.newBlockRef();
         final BlockRef bodyRef = body.newBlockRef();
@@ -82,7 +88,7 @@ public final class ControlFlowGraphTest {
     /// Tests pruning unreachable blocks from a method body via [MethodBody#removeUnusedBlocks].
     @Test
     public void testRemoveUnusedBlocks() {
-        final MethodBody body = MethodBody.create(MethodTypeDesc.of(ClassDesc.of("void")), 0);
+        final MethodBody body = MethodBody.create(MethodTypeDesc.of(CD_void), 0);
 
         final BlockRef bTarget = body.newBlockRef();
         final BlockRef bDead = body.newBlockRef();
@@ -107,13 +113,13 @@ public final class ControlFlowGraphTest {
     /// Tests that exception handler blocks are preserved as reachable when pruning unused blocks.
     @Test
     public void testRemoveUnusedBlocksPreservesExceptionHandlers() {
-        final MethodBody body = MethodBody.create(MethodTypeDesc.of(ClassDesc.of("void")), 0);
+        final MethodBody body = MethodBody.create(MethodTypeDesc.of(CD_void), 0);
 
         final BlockRef handlerRef = body.newBlockRef();
         final BlockRef deadRef = body.newBlockRef();
 
         body.createBlock(b -> {
-            b.onException(ClassDesc.of("java.lang.Exception"), handlerRef);
+            b.onException(CD_Exception, handlerRef);
             b.returnVoid();
         });
         body.addBlockWithRef(handlerRef, BasicBlock.Builder::returnVoid);
@@ -126,5 +132,54 @@ public final class ControlFlowGraphTest {
         assertEquals(2, body.blocks().size());
         assertTrue(body.blocks().contains(handlerRef));
         assertFalse(body.blocks().contains(deadRef));
+    }
+
+    /// Tests structural validation invariants on [MethodBody] and [BasicBlock.Builder].
+    @Test
+    public void testMethodBodyAndBlockValidation() {
+        // Void/top formal parameters must be rejected
+        assertThrows(IllegalArgumentException.class,
+                () -> MethodBody.create(JavaMethodType.of(JavaTypes.JT_VOID, List.of(JavaTypes.JT_VOID)), 0, null));
+        assertThrows(IllegalArgumentException.class,
+                () -> MethodBody.create(JavaMethodType.of(JavaTypes.JT_VOID, List.of(JavaTypes.JT_TOP)), 0, null));
+
+        final MethodBody body = MethodBody.create(MethodTypeDesc.of(CD_void), 0);
+        final BlockRef ref = body.newBlockRef();
+        final BasicBlock first = body.addBlockWithRef(ref, BasicBlock.Builder::returnVoid);
+
+        // blocks() must not expose mutable internal list
+        assertThrows(UnsupportedOperationException.class, () -> body.blocks().clear());
+
+        // Duplicate BlockRef in addBlock / addBlockAfter / addBlockWithRef must be rejected
+        assertThrows(IllegalArgumentException.class, () -> body.addBlock(first));
+        assertThrows(IllegalArgumentException.class, () -> body.addBlockAfter(ref, first));
+        assertThrows(IllegalArgumentException.class, () -> body.addBlockWithRef(ref, BasicBlock.Builder::returnVoid));
+
+        // Foreign exception handler BlockRef must be rejected
+        final MethodBody otherBody = MethodBody.create(MethodTypeDesc.of(CD_void), 0);
+        final BlockRef foreignRef = otherBody.newBlockRef();
+        assertThrows(IllegalArgumentException.class,
+                () -> body.createBlock(b -> b.onException(CD_Exception, foreignRef)));
+
+        // Instructions after a terminator must be rejected
+        assertThrows(IllegalStateException.class, () -> body.createBlock(b -> {
+            b.returnVoid();
+            b.iconst(1);
+        }));
+        assertThrows(IllegalArgumentException.class, () -> body.createBlock(b -> {
+            b.iconst(1);
+            b.returnVoid();
+            b.insert(0, new ReturnInstructionNode(Location.NONE));
+        }));
+
+        // Negative zero float/double constants must not collapse to FCONST_0 / DCONST_0
+        final BasicBlock negZeroBlock = body.createBlock(b -> {
+            final ConstantInstructionNode fNegZero = b.fconst(-0.0f);
+            final ConstantInstructionNode dNegZero = b.dconst(-0.0d);
+            assertEquals(Opcode.LDC, fNegZero.opcode());
+            assertEquals(Opcode.LDC2_W, dNegZero.opcode());
+            b.returnVoid();
+        });
+        assertEquals(2, negZeroBlock.instructions().size());
     }
 }

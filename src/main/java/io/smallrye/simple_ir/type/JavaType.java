@@ -12,8 +12,12 @@ import java.lang.classfile.attribute.StackMapFrameInfo.SimpleVerificationTypeInf
 import java.lang.classfile.attribute.StackMapFrameInfo.UninitializedVerificationTypeInfo;
 import java.lang.classfile.attribute.StackMapFrameInfo.VerificationTypeInfo;
 import java.lang.constant.ClassDesc;
+import java.lang.invoke.ConstantBootstraps;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.VarHandle;
 import java.lang.reflect.Modifier;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Objects;
 import java.util.function.Function;
@@ -25,13 +29,19 @@ import io.smallrye.simple_ir.node.Node;
 /// Represents a Java type, encompassing primitives, reference types, parameterized types,
 /// type variables, arrays, intersection types, type annotations, and JVM bytecode verification states
 /// ({@code null}, {@code top}, {@code uninitialized}, {@code uninitializedThis}).
+///
+/// All {@code JavaType} instances are immutable and thread-safe, and may be freely shared across threads.
 public abstract sealed class JavaType {
+
+    private static final VarHandle ARRAY_TYPE_VH = ConstantBootstraps.fieldVarHandle(
+            MethodHandles.lookup(), "arrayType", VarHandle.class, JavaType.class, JavaType.Array.class);
 
     private final List<Annotation> visible;
     private final List<Annotation> invisible;
-    private JavaType.Array arrayType;
-    private ClassDesc classDesc;
-    private VerificationTypeInfo verificationType;
+    @SuppressWarnings("unused")
+    private volatile JavaType.Array arrayType;
+    private volatile ClassDesc classDesc;
+    private volatile VerificationTypeInfo verificationType;
 
     JavaType(final List<Annotation> visible, final List<Annotation> invisible) {
         this.visible = Assert.checkNotNullParam("visible", visible);
@@ -393,46 +403,79 @@ public abstract sealed class JavaType {
 
     private static JavaType applyTypeAnnotation(final JavaType type, final List<TypeAnnotation.TypePathComponent> path,
             final int pathIndex, final Annotation annotation, final boolean visible) {
+        if (type instanceof JavaType.ClassType ct) {
+            return applyTypeAnnotationToClassChain(ct, path, pathIndex, annotation, visible);
+        }
         if (pathIndex >= path.size()) {
             return visible ? type.withVisibleAnnotation(annotation) : type.withInvisibleAnnotation(annotation);
         }
         final TypeAnnotation.TypePathComponent comp = path.get(pathIndex);
-        return switch (comp.typePathKind()) {
-            case ARRAY -> {
-                if (type instanceof JavaType.Array arr) {
-                    final JavaType subComponent = applyTypeAnnotation(arr.componentType(), path, pathIndex + 1, annotation,
-                            visible);
-                    yield new Array(subComponent, arr.dimensions(), arr.visibleAnnotations(), arr.invisibleAnnotations());
-                }
-                yield type;
+        if (comp.typePathKind() == TypeAnnotation.TypePathComponent.Kind.ARRAY && type instanceof JavaType.Array arr) {
+            final JavaType subComponent = applyTypeAnnotation(arr.componentType(), path, pathIndex + 1, annotation, visible);
+            return new Array(subComponent, arr.visibleAnnotations(), arr.invisibleAnnotations());
+        }
+        return type;
+    }
+
+    private static ClassType applyTypeAnnotationToClassChain(final ClassType innermost,
+            final List<TypeAnnotation.TypePathComponent> path, final int pathIndex, final Annotation annotation,
+            final boolean visible) {
+        final List<ClassType> chain = unwindClassChain(innermost);
+        int depth = 0;
+        int idx = pathIndex;
+        while (idx < path.size() && path.get(idx).typePathKind() == TypeAnnotation.TypePathComponent.Kind.INNER_TYPE) {
+            depth++;
+            idx++;
+        }
+        if (depth >= chain.size()) {
+            return innermost;
+        }
+        final ClassType target = chain.get(depth);
+        final ClassType updated = applyTypeAnnotationToClassSegment(target, path, idx, annotation, visible);
+        if (updated == target) {
+            return innermost;
+        }
+        ClassType result = updated;
+        for (int i = depth + 1; i < chain.size(); i++) {
+            final InnerClass seg = (InnerClass) chain.get(i);
+            result = new InnerClass(result, seg.simpleName(), seg.typeArguments(), seg.visibleAnnotations(),
+                    seg.invisibleAnnotations());
+        }
+        return result;
+    }
+
+    private static ClassType applyTypeAnnotationToClassSegment(final ClassType segment,
+            final List<TypeAnnotation.TypePathComponent> path, final int pathIndex, final Annotation annotation,
+            final boolean visible) {
+        if (pathIndex >= path.size()) {
+            return (ClassType) (visible ? segment.withVisibleAnnotation(annotation)
+                    : segment.withInvisibleAnnotation(annotation));
+        }
+        final TypeAnnotation.TypePathComponent comp = path.get(pathIndex);
+        if (comp.typePathKind() == TypeAnnotation.TypePathComponent.Kind.TYPE_ARGUMENT) {
+            final int argIdx = comp.typeArgumentIndex();
+            final List<TypeArgument> args = segment.typeArguments();
+            if (argIdx >= 0 && argIdx < args.size()) {
+                final TypeArgument arg = args.get(argIdx);
+                final TypeArgument subArg = applyTypeAnnotationToArg(arg, path, pathIndex + 1, annotation, visible);
+                final List<TypeArgument> newArgs = new ArrayList<>(args);
+                newArgs.set(argIdx, subArg);
+                return segment.withArguments(newArgs);
             }
-            case INNER_TYPE -> {
-                if (type instanceof JavaType.InnerClass inner) {
-                    final JavaType subEnclosing = applyTypeAnnotation(inner.enclosing(), path, pathIndex + 1, annotation,
-                            visible);
-                    if (subEnclosing instanceof JavaType.ClassType ct) {
-                        yield new InnerClass(ct, inner.simpleName(), inner.typeArguments(), inner.visibleAnnotations(),
-                                inner.invisibleAnnotations());
-                    }
-                }
-                yield type;
-            }
-            case TYPE_ARGUMENT -> {
-                if (type instanceof JavaType.ClassType ct) {
-                    final int argIdx = comp.typeArgumentIndex();
-                    final List<TypeArgument> args = ct.typeArguments();
-                    if (argIdx >= 0 && argIdx < args.size()) {
-                        final TypeArgument arg = args.get(argIdx);
-                        final TypeArgument subArg = applyTypeAnnotationToArg(arg, path, pathIndex + 1, annotation, visible);
-                        final List<TypeArgument> newArgs = new ArrayList<>(args);
-                        newArgs.set(argIdx, subArg);
-                        yield ct.withArguments(newArgs);
-                    }
-                }
-                yield type;
-            }
-            case WILDCARD -> type;
-        };
+        }
+        return segment;
+    }
+
+    private static List<ClassType> unwindClassChain(final ClassType innermost) {
+        final List<ClassType> chain = new ArrayList<>();
+        ClassType cur = innermost;
+        while (cur instanceof InnerClass inner) {
+            chain.add(inner);
+            cur = inner.enclosing();
+        }
+        chain.add(cur);
+        Collections.reverse(chain);
+        return chain;
     }
 
     private static TypeArgument applyTypeAnnotationToArg(final TypeArgument arg,
@@ -489,6 +532,32 @@ public abstract sealed class JavaType {
     private static void collectTypeAnnotations(final JavaType type, final TypeAnnotation.TargetInfo targetInfo,
             final List<TypeAnnotation.TypePathComponent> currentPath, final List<TypeAnnotation> visibleTarget,
             final List<TypeAnnotation> invisibleTarget) {
+        if (type instanceof JavaType.ClassType ct) {
+            final List<ClassType> chain = unwindClassChain(ct);
+            final List<TypeAnnotation.TypePathComponent> segPath = new ArrayList<>(currentPath);
+            for (int i = 0; i < chain.size(); i++) {
+                if (i > 0) {
+                    segPath.add(TypeAnnotation.TypePathComponent.INNER_TYPE);
+                }
+                final ClassType seg = chain.get(i);
+                final List<TypeAnnotation.TypePathComponent> frozenSegPath = List.copyOf(segPath);
+                for (final Annotation a : seg.visibleAnnotations()) {
+                    visibleTarget.add(TypeAnnotation.of(targetInfo, frozenSegPath, a));
+                }
+                for (final Annotation a : seg.invisibleAnnotations()) {
+                    invisibleTarget.add(TypeAnnotation.of(targetInfo, frozenSegPath, a));
+                }
+                final List<TypeArgument> args = seg.typeArguments();
+                for (int a = 0; a < args.size(); a++) {
+                    final List<TypeAnnotation.TypePathComponent> argPath = new ArrayList<>(segPath.size() + 1);
+                    argPath.addAll(segPath);
+                    argPath.add(TypeAnnotation.TypePathComponent.of(TypeAnnotation.TypePathComponent.Kind.TYPE_ARGUMENT, a));
+                    collectTypeAnnotationsFromArg(args.get(a), targetInfo, List.copyOf(argPath), visibleTarget,
+                            invisibleTarget);
+                }
+            }
+            return;
+        }
         for (final Annotation a : type.visibleAnnotations()) {
             visibleTarget.add(TypeAnnotation.of(targetInfo, currentPath, a));
         }
@@ -496,42 +565,27 @@ public abstract sealed class JavaType {
             invisibleTarget.add(TypeAnnotation.of(targetInfo, currentPath, a));
         }
         if (type instanceof JavaType.Array arr) {
-            final List<TypeAnnotation.TypePathComponent> nextPath = new ArrayList<>(currentPath.size() + arr.dimensions());
+            final List<TypeAnnotation.TypePathComponent> nextPath = new ArrayList<>(currentPath.size() + 1);
             nextPath.addAll(currentPath);
-            for (int i = 0; i < arr.dimensions(); i++) {
-                nextPath.add(TypeAnnotation.TypePathComponent.ARRAY);
-            }
+            nextPath.add(TypeAnnotation.TypePathComponent.ARRAY);
             collectTypeAnnotations(arr.componentType(), targetInfo, List.copyOf(nextPath), visibleTarget, invisibleTarget);
-        } else if (type instanceof JavaType.ClassType ct) {
-            final List<TypeArgument> args = ct.typeArguments();
-            for (int i = 0; i < args.size(); i++) {
-                final TypeArgument arg = args.get(i);
-                final List<TypeAnnotation.TypePathComponent> nextPath = new ArrayList<>(currentPath.size() + 1);
-                nextPath.addAll(currentPath);
-                nextPath.add(TypeAnnotation.TypePathComponent.of(TypeAnnotation.TypePathComponent.Kind.TYPE_ARGUMENT, i));
-                collectTypeAnnotationsFromArg(arg, targetInfo, List.copyOf(nextPath), visibleTarget, invisibleTarget);
-            }
-            if (ct instanceof JavaType.InnerClass inner) {
-                final List<TypeAnnotation.TypePathComponent> nextPath = new ArrayList<>(currentPath.size() + 1);
-                nextPath.addAll(currentPath);
-                nextPath.add(TypeAnnotation.TypePathComponent.INNER_TYPE);
-                collectTypeAnnotations(inner.enclosing(), targetInfo, List.copyOf(nextPath), visibleTarget, invisibleTarget);
-            }
         }
     }
 
     private static void collectTypeAnnotationsFromArg(final TypeArgument arg, final TypeAnnotation.TargetInfo targetInfo,
             final List<TypeAnnotation.TypePathComponent> currentPath, final List<TypeAnnotation> visibleTarget,
             final List<TypeAnnotation> invisibleTarget) {
+        if (arg instanceof TypeArgument.OfExact exact) {
+            collectTypeAnnotations(exact.type(), targetInfo, currentPath, visibleTarget, invisibleTarget);
+            return;
+        }
         for (final Annotation a : arg.visibleAnnotations()) {
             visibleTarget.add(TypeAnnotation.of(targetInfo, currentPath, a));
         }
         for (final Annotation a : arg.invisibleAnnotations()) {
             invisibleTarget.add(TypeAnnotation.of(targetInfo, currentPath, a));
         }
-        if (arg instanceof TypeArgument.OfExact exact) {
-            collectTypeAnnotations(exact.type(), targetInfo, currentPath, visibleTarget, invisibleTarget);
-        } else if (arg instanceof OfBounded bounded) {
+        if (arg instanceof OfBounded bounded) {
             final List<TypeAnnotation.TypePathComponent> nextPath = new ArrayList<>(currentPath.size() + 1);
             nextPath.addAll(currentPath);
             nextPath.add(TypeAnnotation.TypePathComponent.WILDCARD);
@@ -540,20 +594,26 @@ public abstract sealed class JavaType {
     }
 
     /// {@return an array type having this type as its component type}
+    ///
+    /// @throws IllegalArgumentException if this type cannot be an array component or exceeds 255 dimensions
     public JavaType.Array arrayType() {
         final JavaType.Array array = this.arrayType;
         if (array != null) {
             return array;
         }
-        return this.arrayType = new Array(this, 1, List.of(), List.of());
+        final JavaType.Array created = new Array(this, List.of(), List.of());
+        final JavaType.Array witness = (JavaType.Array) ARRAY_TYPE_VH.compareAndExchange(this, null, created);
+        return witness != null ? witness : created;
     }
 
     /// {@return an array type having this type as its component type with the given dimensions}
     ///
-    /// @param dimensions the number of dimensions (must be positive)
+    /// @param dimensions the number of dimensions (must be between 1 and 255)
+    /// @throws IllegalArgumentException if {@code dimensions} is out of range, exceeds 255 total dimensions,
+    ///         or this type cannot be an array element type
     public JavaType.Array arrayType(final int dimensions) {
-        if (dimensions <= 0) {
-            throw new IllegalArgumentException("Dimensions must be positive: " + dimensions);
+        if (dimensions <= 0 || dimensions > 255) {
+            throw new IllegalArgumentException("Array dimensions must be between 1 and 255: " + dimensions);
         }
         JavaType cur = this;
         for (int i = 0; i < dimensions; i++) {
@@ -668,6 +728,7 @@ public abstract sealed class JavaType {
             super(List.of(), List.of());
         }
 
+        /// Returns this {@code top} type unchanged because verifier pseudo-types do not carry type annotations.
         @Override
         public Top withAnnotations(final List<Annotation> visible, final List<Annotation> invisible) {
             return this;
@@ -717,7 +778,11 @@ public abstract sealed class JavaType {
     /// Base class for all reference Java types.
     public static abstract sealed class Reference extends JavaType
             permits Array, Intersection, Throws, Null, Uninitialized, UninitializedThis {
-        private TypeArgument.OfExact asArgument;
+        private static final VarHandle AS_ARGUMENT_VH = ConstantBootstraps.fieldVarHandle(
+                MethodHandles.lookup(), "asArgument", VarHandle.class, Reference.class, TypeArgument.OfExact.class);
+
+        @SuppressWarnings("unused")
+        private volatile TypeArgument.OfExact asArgument;
 
         Reference(final List<Annotation> visible, final List<Annotation> invisible) {
             super(visible, invisible);
@@ -742,7 +807,9 @@ public abstract sealed class JavaType {
             if (arg != null) {
                 return arg;
             }
-            return this.asArgument = new TypeArgument.OfExact(this);
+            final TypeArgument.OfExact created = new TypeArgument.OfExact(this);
+            final TypeArgument.OfExact witness = (TypeArgument.OfExact) AS_ARGUMENT_VH.compareAndExchange(this, null, created);
+            return witness != null ? witness : created;
         }
 
         /// Maps type variables within this reference type.
@@ -755,13 +822,22 @@ public abstract sealed class JavaType {
     /// An array type.
     public static final class Array extends Reference {
         private final JavaType componentType;
-        private final int dimensions;
+        private final int totalDimensions;
 
-        Array(final JavaType componentType, final int dimensions, final List<Annotation> visible,
-                final List<Annotation> invisible) {
+        Array(final JavaType componentType, final List<Annotation> visible, final List<Annotation> invisible) {
             super(visible, invisible);
-            this.componentType = Assert.checkNotNullParam("componentType", componentType);
-            this.dimensions = Assert.checkMinimumParameter("dimensions", 1, dimensions);
+            Assert.checkNotNullParam("componentType", componentType);
+            if (componentType.isVoid() || componentType.isTop() || componentType.isNull()
+                    || componentType.isUninitialized() || componentType.isUninitializedThis()
+                    || componentType instanceof Intersection) {
+                throw new IllegalArgumentException("Invalid array component type: " + componentType);
+            }
+            final int dims = 1 + (componentType instanceof Array arr ? arr.dimensions() : 0);
+            if (dims > 255) {
+                throw new IllegalArgumentException("Array dimensions cannot exceed 255: " + dims);
+            }
+            this.componentType = componentType;
+            this.totalDimensions = dims;
         }
 
         /// {@return the component type of this array}
@@ -769,9 +845,9 @@ public abstract sealed class JavaType {
             return componentType;
         }
 
-        /// {@return the number of dimensions of this array}
+        /// {@return the total number of dimensions of this array}
         public int dimensions() {
-            return dimensions;
+            return totalDimensions;
         }
 
         /// {@return the outermost element type of this array}
@@ -785,7 +861,7 @@ public abstract sealed class JavaType {
 
         @Override
         public Array withAnnotations(final List<Annotation> visible, final List<Annotation> invisible) {
-            return new Array(componentType, dimensions, visible, invisible);
+            return new Array(componentType, visible, invisible);
         }
 
         @Override
@@ -795,7 +871,7 @@ public abstract sealed class JavaType {
 
         @Override
         protected ClassDesc computeClassDesc() {
-            return componentType.classDesc().arrayType(dimensions);
+            return componentType.classDesc().arrayType();
         }
 
         @Override
@@ -807,7 +883,7 @@ public abstract sealed class JavaType {
         public Reference mapTypeVariables(final Function<String, ? extends Reference> mapper) {
             if (componentType instanceof Reference ref) {
                 final Reference mapped = ref.mapTypeVariables(mapper);
-                return mapped == ref ? this : mapped.arrayType(dimensions);
+                return mapped == ref ? this : new Array(mapped, visibleAnnotations(), invisibleAnnotations());
             }
             return this;
         }
@@ -822,25 +898,25 @@ public abstract sealed class JavaType {
         /// @param other the other array type
         /// @return {@code true} if equal, {@code false} otherwise
         public boolean equals(final Array other) {
-            return this == other || other != null && dimensions == other.dimensions && componentType.equals(other.componentType)
+            return this == other || other != null && componentType.equals(other.componentType)
                     && visibleAnnotations().equals(other.visibleAnnotations())
                     && invisibleAnnotations().equals(other.invisibleAnnotations());
         }
 
         @Override
         public int hashCode() {
-            return Util.hash(componentType.hashCode(), dimensions, visibleAnnotations().hashCode(),
+            return Util.hash(componentType.hashCode(), visibleAnnotations().hashCode(),
                     invisibleAnnotations().hashCode());
         }
 
         @Override
         public String toString() {
-            return componentType.toString() + "[]".repeat(dimensions);
+            return componentType.toString() + "[]";
         }
 
         @Override
         public StringBuilder appendGenericSignature(final StringBuilder b) {
-            b.repeat("[", Math.max(0, dimensions));
+            b.append('[');
             return componentType.appendGenericSignature(b);
         }
     }
@@ -1106,6 +1182,16 @@ public abstract sealed class JavaType {
         }
 
         @Override
+        public RootClass withTypeArguments(final List<TypeArgument> typeArguments) {
+            return withArguments(typeArguments);
+        }
+
+        @Override
+        public RootClass withTypeArguments(final TypeArgument... typeArguments) {
+            return withArguments(List.of(typeArguments));
+        }
+
+        @Override
         public Reference mapTypeVariables(final Function<String, ? extends Reference> mapper) {
             if (typeArguments().isEmpty()) {
                 return this;
@@ -1197,6 +1283,16 @@ public abstract sealed class JavaType {
         }
 
         @Override
+        public InnerClass withTypeArguments(final List<TypeArgument> typeArguments) {
+            return withArguments(typeArguments);
+        }
+
+        @Override
+        public InnerClass withTypeArguments(final TypeArgument... typeArguments) {
+            return withArguments(List.of(typeArguments));
+        }
+
+        @Override
         public Reference mapTypeVariables(final Function<String, ? extends Reference> mapper) {
             final Reference mappedEnclosing = enclosing.mapTypeVariables(mapper);
             final List<TypeArgument> mappedArgs = typeArguments().stream().map(a -> a.mapTypeVariables(mapper)).toList();
@@ -1260,6 +1356,7 @@ public abstract sealed class JavaType {
             super(List.of(), List.of());
         }
 
+        /// Returns this {@code null} type unchanged because verifier pseudo-types do not carry type annotations.
         @Override
         public Null withAnnotations(final List<Annotation> visible, final List<Annotation> invisible) {
             return this;
@@ -1319,6 +1416,7 @@ public abstract sealed class JavaType {
             this.label = label;
         }
 
+        /// Returns this {@code uninitialized} type unchanged because verifier pseudo-types do not carry type annotations.
         @Override
         public Uninitialized withAnnotations(final List<Annotation> visible, final List<Annotation> invisible) {
             return this;
@@ -1401,6 +1499,7 @@ public abstract sealed class JavaType {
             this.classDesc = Assert.checkNotNullParam("classDesc", classDesc);
         }
 
+        /// Returns this {@code uninitializedThis} type unchanged because verifier pseudo-types do not carry type annotations.
         @Override
         public UninitializedThis withAnnotations(final List<Annotation> visible, final List<Annotation> invisible) {
             return this;

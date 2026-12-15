@@ -31,6 +31,8 @@ import io.smallrye.simple_ir.type.JavaType;
 import io.smallrye.simple_ir.type.JavaTypes;
 
 /// Represents a method body in Simple IR, coordinating basic blocks, local slots, and control-flow transformations.
+///
+/// {@code MethodBody} is mutable and is not thread-safe; callers must confine mutations or synchronize externally.
 public final class MethodBody {
     private final JavaMethodType methodType;
     private final int accessFlags;
