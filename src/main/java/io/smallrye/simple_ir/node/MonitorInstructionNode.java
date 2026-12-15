@@ -1,0 +1,44 @@
+package io.smallrye.simple_ir.node;
+
+import java.lang.classfile.Opcode;
+
+import io.smallrye.common.constraint.Assert;
+import io.smallrye.simple_ir.Location;
+import io.smallrye.simple_ir.type.JavaTypes;
+
+/// An instruction node representing a monitor synchronization operation ({@code monitorenter} or {@code monitorexit}).
+public final class MonitorInstructionNode extends InstructionNode {
+    private final Opcode opcode;
+    private final Node objectNode;
+
+    /// Constructs a monitor instruction node.
+    ///
+    /// @param location the location (must not be {@code null})
+    /// @param opcode the monitor opcode (must not be {@code null})
+    /// @param objectNode the object reference node (must not be {@code null})
+    public MonitorInstructionNode(final Location location, final Opcode opcode, final Node objectNode) {
+        super(location, JavaTypes.JT_VOID);
+        this.opcode = Assert.checkNotNullParam("opcode", opcode);
+        this.objectNode = Assert.checkNotNullParam("objectNode", objectNode);
+    }
+
+    /// {@return the object reference node}
+    public Node objectNode() {
+        return objectNode;
+    }
+
+    @Override
+    public InstructionNode withReplacedInput(final Node oldInput, final Node newInput) {
+        Assert.checkNotNullParam("oldInput", oldInput);
+        Assert.checkNotNullParam("newInput", newInput);
+        if (objectNode == oldInput) {
+            return new MonitorInstructionNode(location(), opcode, newInput);
+        }
+        return this;
+    }
+
+    @Override
+    public Opcode opcode() {
+        return opcode;
+    }
+}
