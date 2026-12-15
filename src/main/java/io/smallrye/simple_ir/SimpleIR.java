@@ -483,12 +483,16 @@ public final class SimpleIR {
     ///
     /// @param body the method body (must not be {@code null})
     /// @param codeBuilder the classfile code builder (must not be {@code null})
+    /// @throws UnresolvedTargetException if a branch, jump, switch, or exception handler targets a block not present in {@code body}
+    /// @throws InvalidLocalSlotException if an instruction or block references a local slot not registered in {@code body}
     public void write(final MethodBody body, final CodeBuilder codeBuilder) {
         Assert.checkNotNullParam("body", body);
         Assert.checkNotNullParam("codeBuilder", codeBuilder);
 
-        // Assign physical slot indices to all dynamic local slots
-        final Map<LocalSlot, Integer> slotMap = assignPhysicalSlots(body);
+        // Validate and assign physical slot indices to all declared local slots
+        final SlotAssignment slotAssignment = assignPhysicalSlots(body);
+        final Map<DynamicLocalSlot, PinnedLocalSlot> dynamicSlots = slotAssignment.dynamicSlots();
+        final int baseMaxSlot = slotAssignment.nextFreeSlot();
         final List<BasicBlock> blocks = body.basicBlocks();
 
         // Map blocks to labels by stable BlockRef
@@ -502,60 +506,19 @@ public final class SimpleIR {
         // Emit blocks
         for (int i = 0; i < blocks.size(); i++) {
             final BasicBlock b = blocks.get(i);
+            final BasicBlock nextBlock = i + 1 < blocks.size() ? blocks.get(i + 1) : null;
+            final BlockRef nextBlockRef = nextBlock != null ? nextBlock.ref() : null;
             codeBuilder.labelBinding(blockLabels.get(b.ref()));
 
-            final Set<Node> emittedNodes = Collections.newSetFromMap(new IdentityHashMap<>());
+            final BlockEmitter emitter = new BlockEmitter(b, codeBuilder, dynamicSlots, baseMaxSlot, blockLabels,
+                    nextBlockRef, nextBlock, retainLineNumbers);
+            emitter.emit();
 
-            // Emit instructions
-            for (final InstructionNode inst : b.instructions()) {
-                if (retainLineNumbers && inst.location().startLineNumber() > 0) {
-                    codeBuilder.lineNumber(inst.location().startLineNumber());
-                }
-                emitInstruction(inst, codeBuilder, slotMap, blockLabels,
-                        i + 1 < blocks.size() ? blocks.get(i + 1).ref() : null, emittedNodes);
-            }
             codeBuilder.labelBinding(blockEndLabels.get(b.ref()));
         }
 
-        // Emit exception handlers with contiguous range coalescing
-        final Set<ExceptionHandlerEntry> allHandlers = new LinkedHashSet<>();
-        for (final BasicBlock b : blocks) {
-            allHandlers.addAll(b.exceptionHandlers());
-        }
-
-        for (final ExceptionHandlerEntry handler : allHandlers) {
-            Label rangeStart = null;
-            Label rangeEnd = null;
-            for (final BasicBlock b : blocks) {
-                if (b.exceptionHandlers().contains(handler)) {
-                    if (rangeStart == null) {
-                        rangeStart = blockLabels.get(b.ref());
-                    }
-                    rangeEnd = blockEndLabels.get(b.ref());
-                } else if (rangeStart != null) {
-                    final Label handlerLbl = blockLabels.get(handler.handlerBlock());
-                    if (handlerLbl != null) {
-                        if (handler.catchType() != null) {
-                            codeBuilder.exceptionCatch(rangeStart, rangeEnd, handlerLbl, handler.catchType());
-                        } else {
-                            codeBuilder.exceptionCatchAll(rangeStart, rangeEnd, handlerLbl);
-                        }
-                    }
-                    rangeStart = null;
-                    rangeEnd = null;
-                }
-            }
-            if (rangeStart != null) {
-                final Label handlerLbl = blockLabels.get(handler.handlerBlock());
-                if (handlerLbl != null) {
-                    if (handler.catchType() != null) {
-                        codeBuilder.exceptionCatch(rangeStart, rangeEnd, handlerLbl, handler.catchType());
-                    } else {
-                        codeBuilder.exceptionCatchAll(rangeStart, rangeEnd, handlerLbl);
-                    }
-                }
-            }
-        }
+        // Emit exception handlers with contiguous range coalescing while preserving per-block priority
+        emitExceptionHandlers(blocks, blockLabels, blockEndLabels, codeBuilder);
 
         // Emit local variables and local variable type table with contiguous range coalescing
         if (retainLocalVariables) {
@@ -563,7 +526,10 @@ public final class SimpleIR {
             final List<TypeAnnotation> localVarInvisibleAnns = new ArrayList<>();
 
             for (final LocalSlot slot : body.localSlots()) {
-                final int physSlot = slotMap.getOrDefault(slot, Integer.valueOf(0)).intValue();
+                if (slot.name() == null) {
+                    continue;
+                }
+                final int physSlot = resolvePhysicalIndex(slot, dynamicSlots);
                 Label rangeStart = null;
                 Label rangeEnd = null;
 
@@ -574,36 +540,15 @@ public final class SimpleIR {
                         }
                         rangeEnd = blockEndLabels.get(b.ref());
                     } else if (rangeStart != null) {
-                        codeBuilder.localVariable(physSlot, slot.name(), slot.type().classDesc(), rangeStart, rangeEnd);
-                        if (slot.type().signatureString() != null) {
-                            codeBuilder.localVariableType(physSlot, slot.name(),
-                                    Signature.parseFrom(slot.type().signatureString()), rangeStart, rangeEnd);
-                        }
-                        if (retainTypeAnnotations) {
-                            final TypeAnnotation.LocalVarTargetInfo targetEntry = TypeAnnotation.LocalVarTargetInfo.of(
-                                    rangeStart,
-                                    rangeEnd, physSlot);
-                            final TypeAnnotation.TargetInfo targetInfo = TypeAnnotation.TargetInfo
-                                    .ofLocalVariable(List.of(targetEntry));
-                            slot.type().collectTypeAnnotations(targetInfo, localVarVisibleAnns, localVarInvisibleAnns);
-                        }
+                        emitLocalVariableEntry(codeBuilder, slot, physSlot, rangeStart, rangeEnd,
+                                localVarVisibleAnns, localVarInvisibleAnns);
                         rangeStart = null;
                         rangeEnd = null;
                     }
                 }
                 if (rangeStart != null) {
-                    codeBuilder.localVariable(physSlot, slot.name(), slot.type().classDesc(), rangeStart, rangeEnd);
-                    if (slot.type().signatureString() != null) {
-                        codeBuilder.localVariableType(physSlot, slot.name(),
-                                Signature.parseFrom(slot.type().signatureString()), rangeStart, rangeEnd);
-                    }
-                    if (retainTypeAnnotations) {
-                        final TypeAnnotation.LocalVarTargetInfo targetEntry = TypeAnnotation.LocalVarTargetInfo.of(rangeStart,
-                                rangeEnd, physSlot);
-                        final TypeAnnotation.TargetInfo targetInfo = TypeAnnotation.TargetInfo
-                                .ofLocalVariable(List.of(targetEntry));
-                        slot.type().collectTypeAnnotations(targetInfo, localVarVisibleAnns, localVarInvisibleAnns);
-                    }
+                    emitLocalVariableEntry(codeBuilder, slot, physSlot, rangeStart, rangeEnd,
+                            localVarVisibleAnns, localVarInvisibleAnns);
                 }
             }
 
@@ -615,6 +560,147 @@ public final class SimpleIR {
                     codeBuilder.with(RuntimeInvisibleTypeAnnotationsAttribute.of(localVarInvisibleAnns));
                 }
             }
+        }
+    }
+
+    private void emitLocalVariableEntry(final CodeBuilder codeBuilder, final LocalSlot slot, final int physSlot,
+            final Label rangeStart, final Label rangeEnd, final List<TypeAnnotation> visibleAnns,
+            final List<TypeAnnotation> invisibleAnns) {
+        codeBuilder.localVariable(physSlot, slot.name(), slot.type().classDesc(), rangeStart, rangeEnd);
+        if (slot.type().hasGenericSignature()) {
+            codeBuilder.localVariableType(physSlot, slot.name(),
+                    Signature.parseFrom(slot.type().signatureString()), rangeStart, rangeEnd);
+        }
+        if (retainTypeAnnotations) {
+            final TypeAnnotation.LocalVarTargetInfo targetEntry = TypeAnnotation.LocalVarTargetInfo.of(
+                    rangeStart, rangeEnd, physSlot);
+            final TypeAnnotation.TargetInfo targetInfo = TypeAnnotation.TargetInfo
+                    .ofLocalVariable(List.of(targetEntry));
+            slot.type().collectTypeAnnotations(targetInfo, visibleAnns, invisibleAnns);
+        }
+    }
+
+    private static void emitExceptionHandlers(final List<BasicBlock> blocks, final Map<BlockRef, Label> blockLabels,
+            final Map<BlockRef, Label> blockEndLabels, final CodeBuilder codeBuilder) {
+        if (blocks.isEmpty()) {
+            return;
+        }
+        final List<HandlerSpan> spans = new ArrayList<>();
+        final Map<ExceptionHandlerEntry, HandlerSpan> openSpans = new HashMap<>();
+
+        for (int bIdx = 0; bIdx < blocks.size(); bIdx++) {
+            final BasicBlock b = blocks.get(bIdx);
+            for (final ExceptionHandlerEntry eh : b.exceptionHandlers()) {
+                if (!blockLabels.containsKey(eh.handlerBlock())) {
+                    throw new UnresolvedTargetException("Unresolved exception handler block: " + eh.handlerBlock());
+                }
+            }
+            // Close spans not present in this block
+            final Iterator<Map.Entry<ExceptionHandlerEntry, HandlerSpan>> it = openSpans.entrySet().iterator();
+            while (it.hasNext()) {
+                final Map.Entry<ExceptionHandlerEntry, HandlerSpan> entry = it.next();
+                if (!b.exceptionHandlers().contains(entry.getKey())) {
+                    spans.add(entry.getValue());
+                    it.remove();
+                } else {
+                    entry.getValue().endIdx = bIdx;
+                }
+            }
+            // Open new spans for handlers starting in this block
+            for (final ExceptionHandlerEntry eh : b.exceptionHandlers()) {
+                if (!openSpans.containsKey(eh)) {
+                    openSpans.put(eh, new HandlerSpan(eh, bIdx, bIdx));
+                }
+            }
+        }
+        spans.addAll(openSpans.values());
+
+        if (spans.isEmpty()) {
+            return;
+        }
+
+        // Build per-block precedence edges among overlapping spans
+        final int n = spans.size();
+        final List<Set<Integer>> adj = new ArrayList<>(n);
+        final int[] inDegree = new int[n];
+        for (int i = 0; i < n; i++) {
+            adj.add(new LinkedHashSet<>());
+        }
+        for (int bIdx = 0; bIdx < blocks.size(); bIdx++) {
+            final List<ExceptionHandlerEntry> handlers = blocks.get(bIdx).exceptionHandlers();
+            for (int i = 0; i + 1 < handlers.size(); i++) {
+                final int u = findSpanCovering(spans, handlers.get(i), bIdx);
+                final int v = findSpanCovering(spans, handlers.get(i + 1), bIdx);
+                if (u >= 0 && v >= 0 && u != v && adj.get(u).add(Integer.valueOf(v))) {
+                    inDegree[v]++;
+                }
+            }
+        }
+
+        final ArrayDeque<Integer> queue = new ArrayDeque<>();
+        for (int i = 0; i < n; i++) {
+            if (inDegree[i] == 0) {
+                queue.add(Integer.valueOf(i));
+            }
+        }
+        final List<HandlerSpan> ordered = new ArrayList<>(n);
+        while (!queue.isEmpty()) {
+            final int u = queue.poll().intValue();
+            ordered.add(spans.get(u));
+            for (final Integer vObj : adj.get(u)) {
+                final int v = vObj.intValue();
+                if (--inDegree[v] == 0) {
+                    queue.add(vObj);
+                }
+            }
+        }
+
+        if (ordered.size() == n) {
+            for (final HandlerSpan s : ordered) {
+                emitSingleHandler(s.entry, blockLabels.get(blocks.get(s.startIdx).ref()),
+                        blockEndLabels.get(blocks.get(s.endIdx).ref()), blockLabels.get(s.entry.handlerBlock()),
+                        codeBuilder);
+            }
+        } else {
+            // Cycle in handler order across blocks: emit per-block in exact priority order
+            for (final BasicBlock b : blocks) {
+                final Label start = blockLabels.get(b.ref());
+                final Label end = blockEndLabels.get(b.ref());
+                for (final ExceptionHandlerEntry eh : b.exceptionHandlers()) {
+                    emitSingleHandler(eh, start, end, blockLabels.get(eh.handlerBlock()), codeBuilder);
+                }
+            }
+        }
+    }
+
+    private static int findSpanCovering(final List<HandlerSpan> spans, final ExceptionHandlerEntry entry, final int bIdx) {
+        for (int i = 0; i < spans.size(); i++) {
+            final HandlerSpan s = spans.get(i);
+            if (s.startIdx <= bIdx && bIdx <= s.endIdx && s.entry.equals(entry)) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    private static void emitSingleHandler(final ExceptionHandlerEntry handler, final Label start, final Label end,
+            final Label handlerLbl, final CodeBuilder codeBuilder) {
+        if (handler.catchType() != null) {
+            codeBuilder.exceptionCatch(start, end, handlerLbl, handler.catchType());
+        } else {
+            codeBuilder.exceptionCatchAll(start, end, handlerLbl);
+        }
+    }
+
+    private static final class HandlerSpan {
+        final ExceptionHandlerEntry entry;
+        final int startIdx;
+        int endIdx;
+
+        HandlerSpan(final ExceptionHandlerEntry entry, final int startIdx, final int endIdx) {
+            this.entry = entry;
+            this.startIdx = startIdx;
+            this.endIdx = endIdx;
         }
     }
 
@@ -1276,273 +1362,933 @@ public final class SimpleIR {
         return PinnedLocalSlot.pinned(slotIdx, type, name);
     }
 
-    /// Assigns physical local variable indices to dynamic local slots in a method body.
+    /// Validation and physical slot assignment result for a method body.
+    private record SlotAssignment(Map<DynamicLocalSlot, PinnedLocalSlot> dynamicSlots, int nextFreeSlot) {
+    }
+
+    /// Assigns physical local variable indices to dynamic local slots in a method body,
+    /// validating that all referenced local slots are registered on {@code body}.
     ///
     /// @param body the method body
-    /// @return the mapping of local slots to assigned physical indices
-    private static Map<LocalSlot, Integer> assignPhysicalSlots(final MethodBody body) {
-        final Map<LocalSlot, Integer> map = new IdentityHashMap<>();
+    /// @return the pinned mapping for dynamic slots and the next available physical index
+    /// @throws InvalidLocalSlotException if an unregistered local slot is referenced
+    private static SlotAssignment assignPhysicalSlots(final MethodBody body) {
+        final Set<LocalSlot> registered = body.localSlots();
+        final Map<DynamicLocalSlot, PinnedLocalSlot> dynamicMap = new IdentityHashMap<>();
         int maxSlot = 0;
 
-        // Assign pinned slots first
-        for (final LocalSlot slot : body.localSlots()) {
+        // Compute highest physical slot occupied by pinned slots first
+        for (final LocalSlot slot : registered) {
             if (slot instanceof PinnedLocalSlot p) {
-                final int idx = p.physicalIndex();
-                map.put(p, Integer.valueOf(idx));
-                maxSlot = Math.max(maxSlot, idx + p.slotSize());
+                maxSlot = Math.max(maxSlot, p.physicalIndex() + p.slotSize());
             }
         }
 
-        // Assign dynamic slots
-        for (final LocalSlot slot : body.localSlots()) {
+        // Pin dynamic slots
+        for (final LocalSlot slot : registered) {
             if (slot instanceof DynamicLocalSlot d) {
-                map.put(d, Integer.valueOf(maxSlot));
+                dynamicMap.put(d, PinnedLocalSlot.pinned(maxSlot, d.type(), d.name()));
                 maxSlot += d.slotSize();
             }
         }
 
-        return map;
+        // Validate every local slot referenced in blocks and instructions
+        final Set<Node> visited = Collections.newSetFromMap(new IdentityHashMap<>());
+        for (final BasicBlock b : body.basicBlocks()) {
+            for (final LocalSlot s : b.activeLocalSlots()) {
+                requireRegisteredSlot(s, registered);
+            }
+            for (final LocalSlot s : b.localSlots().keySet()) {
+                requireRegisteredSlot(s, registered);
+            }
+            for (final InstructionNode inst : b.instructions()) {
+                validateSlotsInNode(inst, registered, visited);
+            }
+        }
+
+        return new SlotAssignment(dynamicMap.isEmpty() ? Map.of() : dynamicMap, maxSlot);
     }
 
-    /// Emits a single instruction node into a classfile [CodeBuilder].
-    ///
-    /// @param node the instruction node to emit
-    /// @param cb the code builder
-    /// @param slotMap the physical local slot index mapping
-    /// @param blockLabels the mapping of block references to labels
-    /// @param nextConsecutiveBlockRef the next consecutive basic block reference, or {@code null}
-    /// @param emittedNodes the set of nodes already evaluated/emitted in this basic block
-    private static void emitInstruction(final InstructionNode node, final CodeBuilder cb, final Map<LocalSlot, Integer> slotMap,
-            final Map<BlockRef, Label> blockLabels, final BlockRef nextConsecutiveBlockRef, final Set<Node> emittedNodes) {
-        if (emittedNodes.contains(node)) {
+    private static int resolvePhysicalIndex(final LocalSlot slot,
+            final Map<DynamicLocalSlot, PinnedLocalSlot> dynamicSlots) {
+        return switch (slot) {
+            case PinnedLocalSlot p -> p.physicalIndex();
+            case DynamicLocalSlot d -> dynamicSlots.get(d).physicalIndex();
+        };
+    }
+
+    private static void requireRegisteredSlot(final LocalSlot slot, final Set<LocalSlot> registered) {
+        if (!registered.contains(slot)) {
+            throw new InvalidLocalSlotException("Local slot is not registered in MethodBody: " + slot);
+        }
+    }
+
+    private static void validateSlotsInNode(final Node node, final Set<LocalSlot> registered, final Set<Node> visited) {
+        if (node == null || !visited.add(node)) {
             return;
         }
         switch (node) {
+            case LoadInstructionNode li -> requireRegisteredSlot(li.slot(), registered);
             case StoreInstructionNode si -> {
-                emitExpression(si.valueNode(), cb, slotMap, emittedNodes);
-                final int slot = slotMap.getOrDefault(si.slot(), Integer.valueOf(0)).intValue();
-                cb.storeLocal(si.slot().typeKind(), slot);
+                requireRegisteredSlot(si.slot(), registered);
+                validateSlotsInNode(si.valueNode(), registered, visited);
             }
-            case ArrayStoreInstructionNode as -> {
-                emitExpression(as.arrayNode(), cb, slotMap, emittedNodes);
-                emitExpression(as.indexNode(), cb, slotMap, emittedNodes);
-                emitExpression(as.valueNode(), cb, slotMap, emittedNodes);
-                emitArrayStore(as.opcode(), cb);
+            case IncrementInstructionNode ii -> requireRegisteredSlot(ii.slot(), registered);
+            case LocalSlotNode lsn -> requireRegisteredSlot(lsn.slot(), registered);
+            case InitializedNode in -> {
+                validateSlotsInNode(in.uninitializedNode(), registered, visited);
+                validateSlotsInNode(in.initInvokeNode(), registered, visited);
             }
-            case IncrementInstructionNode ii -> {
-                final int slot = slotMap.getOrDefault(ii.slot(), Integer.valueOf(0)).intValue();
-                cb.iinc(slot, ii.increment());
-            }
-            case FieldInstructionNode fi when fi.opcode() == Opcode.PUTFIELD || fi.opcode() == Opcode.PUTSTATIC -> {
-                if (fi.opcode() == Opcode.PUTFIELD) {
-                    emitExpression(fi.receiverNode(), cb, slotMap, emittedNodes);
+            case InstructionNode inst -> {
+                for (final Node op : operandsOf(inst)) {
+                    validateSlotsInNode(op, registered, visited);
                 }
-                emitExpression(fi.valueNode(), cb, slotMap, emittedNodes);
-                cb.fieldAccess(fi.opcode(), fi.owner(), fi.name(), fi.fieldType().classDesc());
-            }
-            case ReturnInstructionNode ri -> {
-                if (ri.returnValueNode() != null) {
-                    emitExpression(ri.returnValueNode(), cb, slotMap, emittedNodes);
-                }
-                if (ri.opcode() == Opcode.RETURN) {
-                    cb.return_();
-                } else {
-                    final TypeKind tk = switch (ri.opcode()) {
-                        case IRETURN -> TypeKind.INT;
-                        case LRETURN -> TypeKind.LONG;
-                        case FRETURN -> TypeKind.FLOAT;
-                        case DRETURN -> TypeKind.DOUBLE;
-                        case ARETURN -> TypeKind.REFERENCE;
-                        default -> TypeKind.VOID;
-                    };
-                    cb.return_(tk);
-                }
-            }
-            case GotoInstructionNode gi -> {
-                emitTargetArgs(gi.targetArgs(), cb, slotMap, emittedNodes);
-                final BlockRef target = gi.targetBlock();
-                if (target != nextConsecutiveBlockRef) {
-                    final Label targetLbl = blockLabels.get(target);
-                    if (targetLbl != null) {
-                        cb.goto_(targetLbl);
+                if (inst instanceof BranchInstructionNode bi) {
+                    for (final Node v : bi.targetArgs().values()) {
+                        validateSlotsInNode(v, registered, visited);
+                    }
+                    for (final Node v : bi.elseArgs().values()) {
+                        validateSlotsInNode(v, registered, visited);
+                    }
+                } else if (inst instanceof SwitchInstructionNode sw) {
+                    for (final Node v : sw.defaultArgs().values()) {
+                        validateSlotsInNode(v, registered, visited);
+                    }
+                    for (final SwitchCase sc : sw.cases()) {
+                        for (final Node v : sc.targetArgs().values()) {
+                            validateSlotsInNode(v, registered, visited);
+                        }
                     }
                 }
             }
-            case BranchInstructionNode bi -> {
-                if (bi.isTwoOperand()) {
-                    emitExpression(bi.leftNode(), cb, slotMap, emittedNodes);
-                    emitExpression(bi.rightNode(), cb, slotMap, emittedNodes);
-                } else {
-                    emitExpression(bi.leftNode(), cb, slotMap, emittedNodes);
-                }
-                final Label targetLbl = blockLabels.get(bi.targetBlock());
-                if (targetLbl != null) {
-                    cb.branch(bi.opcode(), targetLbl);
-                }
-            }
-            case SwitchInstructionNode sw -> {
-                emitExpression(sw.keyNode(), cb, slotMap, emittedNodes);
-                final Label defLbl = blockLabels.get(sw.defaultBlock());
-                final List<java.lang.classfile.instruction.SwitchCase> classfileCases = new ArrayList<>(sw.cases().size());
-                for (final SwitchCase sc : sw.cases()) {
-                    final Label caseLbl = blockLabels.get(sc.targetBlock());
-                    if (caseLbl != null) {
-                        classfileCases.add(java.lang.classfile.instruction.SwitchCase.of(sc.caseValue(), caseLbl));
-                    }
-                }
-                if (sw instanceof TableSwitchInstructionNode tsi) {
-                    cb.tableswitch(tsi.lowValue(), tsi.highValue(), defLbl, classfileCases);
-                } else {
-                    cb.lookupswitch(defLbl, classfileCases);
-                }
-            }
-            case MonitorInstructionNode mi -> {
-                emitExpression(mi.objectNode(), cb, slotMap, emittedNodes);
-                if (mi.opcode() == Opcode.MONITORENTER) {
-                    cb.monitorenter();
-                } else {
-                    cb.monitorexit();
-                }
-            }
-            case NopInstructionNode _ -> cb.nop();
-            case ThrowInstructionNode ti -> {
-                emitExpression(ti.exceptionNode(), cb, slotMap, emittedNodes);
-                cb.athrow();
-            }
-            default -> emitExpression(node, cb, slotMap, emittedNodes);
-        }
-        emittedNodes.add(node);
-    }
-
-    /// Evaluates and pushes target block arguments onto the operand stack before a branch or jump.
-    ///
-    /// @param targetArgs the target block arguments mapping
-    /// @param cb the code builder
-    /// @param slotMap the local slot mapping
-    /// @param emittedNodes the set of already emitted nodes
-    private static void emitTargetArgs(final Map<StackSlot, Node> targetArgs, final CodeBuilder cb,
-            final Map<LocalSlot, Integer> slotMap, final Set<Node> emittedNodes) {
-        if (targetArgs == null || targetArgs.isEmpty()) {
-            return;
-        }
-        final List<Map.Entry<StackSlot, Node>> entries = new ArrayList<>(targetArgs.entrySet());
-        entries.sort(Comparator.comparingInt(e -> e.getKey().index()));
-        for (final Map.Entry<StackSlot, Node> entry : entries) {
-            emitExpression(entry.getValue(), cb, slotMap, emittedNodes);
-        }
-    }
-
-    /// Recursively emits an expression subtree into bytecode instructions that push the result onto the operand stack.
-    ///
-    /// @param expr the expression node to emit
-    /// @param cb the code builder
-    /// @param slotMap the physical local slot index mapping
-    /// @param emittedNodes the set of already emitted nodes
-    private static void emitExpression(final Node expr, final CodeBuilder cb, final Map<LocalSlot, Integer> slotMap,
-            final Set<Node> emittedNodes) {
-        if (expr == null || expr instanceof StackSlotNode || emittedNodes.contains(expr)) {
-            return;
-        }
-        switch (expr) {
-            case LocalSlotNode lsn -> {
-                final int slot = slotMap.getOrDefault(lsn.slot(), Integer.valueOf(0)).intValue();
-                cb.loadLocal(lsn.slot().typeKind(), slot);
-            }
-            case LoadInstructionNode li -> {
-                final int slot = slotMap.getOrDefault(li.slot(), Integer.valueOf(0)).intValue();
-                cb.loadLocal(li.slot().typeKind(), slot);
-            }
-            case ConstantNode cn -> {
-                switch (cn.value()) {
-                    case null -> cb.aconst_null();
-                    case Integer i -> cb.loadConstant(i.intValue());
-                    case Long l -> cb.loadConstant(l.longValue());
-                    case Float f -> cb.loadConstant(f.floatValue());
-                    case Double d -> cb.loadConstant(d.doubleValue());
-                    case ConstantDesc cd -> cb.loadConstant(cd);
-                    default -> {
-                    }
-                }
-            }
-            case ConstantInstructionNode ci -> {
-                if (ci.opcode() == Opcode.ACONST_NULL) {
-                    cb.aconst_null();
-                } else if (ci.constantValue() != null) {
-                    cb.loadConstant(ci.constantValue());
-                }
-            }
-            case BinaryOperatorInstructionNode bo -> {
-                emitExpression(bo.leftNode(), cb, slotMap, emittedNodes);
-                emitExpression(bo.rightNode(), cb, slotMap, emittedNodes);
-                emitBinaryOp(bo.opcode(), cb);
-            }
-            case UnaryOperatorInstructionNode uo -> {
-                emitExpression(uo.operandNode(), cb, slotMap, emittedNodes);
-                emitUnaryOp(uo.opcode(), cb);
-            }
-            case ConvertInstructionNode ci -> {
-                emitExpression(ci.operandNode(), cb, slotMap, emittedNodes);
-                cb.conversion(ci.fromType(), ci.toType());
-            }
-            case ArrayLoadInstructionNode al -> {
-                emitExpression(al.arrayNode(), cb, slotMap, emittedNodes);
-                emitExpression(al.indexNode(), cb, slotMap, emittedNodes);
-                cb.arrayLoad(al.typeKind());
-            }
-            case ArrayLengthInstructionNode al -> {
-                emitExpression(al.arrayNode(), cb, slotMap, emittedNodes);
-                cb.arraylength();
-            }
-            case FieldInstructionNode fi -> {
-                if (fi.opcode() == Opcode.GETFIELD) {
-                    emitExpression(fi.receiverNode(), cb, slotMap, emittedNodes);
-                }
-                cb.fieldAccess(fi.opcode(), fi.owner(), fi.name(), fi.fieldType().classDesc());
-            }
-            case InvokeInstructionNode ii -> {
-                if (ii.receiverNode() != null) {
-                    emitExpression(ii.receiverNode(), cb, slotMap, emittedNodes);
-                }
-                for (final Node arg : ii.arguments()) {
-                    emitExpression(arg, cb, slotMap, emittedNodes);
-                }
-                cb.invoke(ii.opcode(), ii.owner(), ii.name(), ii.methodType().toMethodTypeDesc(), ii.isInterface());
-            }
-            case InvokeDynamicInstructionNode idi -> {
-                for (final Node arg : idi.arguments()) {
-                    emitExpression(arg, cb, slotMap, emittedNodes);
-                }
-                cb.invokedynamic(DynamicCallSiteDesc.of(idi.bootstrapMethod(), idi.name(), idi.methodType().toMethodTypeDesc(),
-                        idi.bootstrapArgs().toArray(ConstantDesc[]::new)));
-            }
-            case TypeCheckInstructionNode tc -> {
-                emitExpression(tc.targetNode(), cb, slotMap, emittedNodes);
-                if (tc.isInstanceOf()) {
-                    cb.instanceOf(tc.targetClass());
-                } else {
-                    cb.checkcast(tc.targetClass());
-                }
-            }
-            case NewObjectInstructionNode no -> cb.new_(no.classDesc());
-            case NewArrayInstructionNode na -> {
-                emitExpression(na.lengthNode(), cb, slotMap, emittedNodes);
-                if (na.opcode() == Opcode.NEWARRAY) {
-                    cb.newarray(na.componentType().typeKind());
-                } else {
-                    cb.anewarray(na.componentType().classDesc());
-                }
-            }
-            case NewMultiArrayInstructionNode nma -> {
-                for (final Node dim : nma.dimensionNodes()) {
-                    emitExpression(dim, cb, slotMap, emittedNodes);
-                }
-                cb.multianewarray(nma.arrayDesc(), nma.dimensions());
-            }
-            case InitializedNode in -> emitExpression(in.uninitializedNode(), cb, slotMap, emittedNodes);
             default -> {
             }
         }
-        emittedNodes.add(expr);
+    }
+
+    private static List<Node> operandsOf(final InstructionNode node) {
+        return switch (node) {
+            case StoreInstructionNode si -> List.of(si.valueNode());
+            case ArrayStoreInstructionNode as -> List.of(as.arrayNode(), as.indexNode(), as.valueNode());
+            case FieldInstructionNode fi -> switch (fi.opcode()) {
+                case GETFIELD -> List.of(fi.receiverNode());
+                case PUTSTATIC -> List.of(fi.valueNode());
+                case PUTFIELD -> List.of(fi.receiverNode(), fi.valueNode());
+                default -> List.of();
+            };
+            case ReturnInstructionNode ri -> ri.returnValueNode() != null ? List.of(ri.returnValueNode()) : List.of();
+            case GotoInstructionNode gi -> sortedArgValues(gi.targetArgs());
+            case BranchInstructionNode bi -> bi.isTwoOperand()
+                    ? List.of(bi.leftNode(), bi.rightNode())
+                    : List.of(bi.leftNode());
+            case SwitchInstructionNode sw -> List.of(sw.keyNode());
+            case MonitorInstructionNode mi -> List.of(mi.objectNode());
+            case ThrowInstructionNode ti -> List.of(ti.exceptionNode());
+            case BinaryOperatorInstructionNode bo -> List.of(bo.leftNode(), bo.rightNode());
+            case UnaryOperatorInstructionNode uo -> List.of(uo.operandNode());
+            case ConvertInstructionNode ci -> List.of(ci.operandNode());
+            case ArrayLoadInstructionNode al -> List.of(al.arrayNode(), al.indexNode());
+            case ArrayLengthInstructionNode al -> List.of(al.arrayNode());
+            case InvokeInstructionNode ii -> {
+                if (ii.receiverNode() == null) {
+                    yield ii.arguments();
+                }
+                final List<Node> ops = new ArrayList<>(1 + ii.arguments().size());
+                ops.add(ii.receiverNode());
+                ops.addAll(ii.arguments());
+                yield ops;
+            }
+            case InvokeDynamicInstructionNode idi -> idi.arguments();
+            case TypeCheckInstructionNode tc -> List.of(tc.targetNode());
+            case NewArrayInstructionNode na -> List.of(na.lengthNode());
+            case NewMultiArrayInstructionNode nma -> nma.dimensionNodes();
+            default -> List.of();
+        };
+    }
+
+    private static List<Node> sortedArgValues(final Map<StackSlot, Node> targetArgs) {
+        if (targetArgs == null || targetArgs.isEmpty()) {
+            return List.of();
+        }
+        final List<Map.Entry<StackSlot, Node>> entries = new ArrayList<>(targetArgs.entrySet());
+        entries.sort(Comparator.comparingInt(e -> e.getKey().index()));
+        final List<Node> values = new ArrayList<>(entries.size());
+        for (final Map.Entry<StackSlot, Node> entry : entries) {
+            values.add(entry.getValue());
+        }
+        return values;
+    }
+
+    /// Plans stack placement/spilling and emits a single [BasicBlock] into a [CodeBuilder].
+    private static final class BlockEmitter {
+        private final BasicBlock block;
+        private final CodeBuilder cb;
+        private final Map<DynamicLocalSlot, PinnedLocalSlot> dynamicSlots;
+        private int nextTempSlot;
+        private final Map<BlockRef, Label> blockLabels;
+        private final BlockRef nextConsecutiveBlockRef;
+        private final BasicBlock nextConsecutiveBlock;
+        private final boolean retainLineNumbers;
+
+        private final Set<Node> blockInstructions = Collections.newSetFromMap(new IdentityHashMap<>());
+        private final Map<Node, Integer> useCounts = new IdentityHashMap<>();
+        private final Set<Node> scannedSubtrees = Collections.newSetFromMap(new IdentityHashMap<>());
+        private final Map<InvokeInstructionNode, InitializedNode> canonicalInitByInvoke = new IdentityHashMap<>();
+        private final Map<InitializedNode, InitializedNode> canonicalInitAlias = new IdentityHashMap<>();
+        private final Map<NewObjectInstructionNode, InvokeInstructionNode> initInvokeByNew = new IdentityHashMap<>();
+        private final List<StackSlotNode> entryStackSlots;
+        private final Set<Node> needsSpill = Collections.newSetFromMap(new IdentityHashMap<>());
+        private final Map<Node, Integer> spillSlots = new IdentityHashMap<>();
+        private final List<Node> fallthroughOutputs = new ArrayList<>();
+        private final List<Node> liveStack = new ArrayList<>();
+
+        BlockEmitter(final BasicBlock block, final CodeBuilder cb, final Map<DynamicLocalSlot, PinnedLocalSlot> dynamicSlots,
+                final int baseTempSlot, final Map<BlockRef, Label> blockLabels,
+                final BlockRef nextConsecutiveBlockRef, final BasicBlock nextConsecutiveBlock,
+                final boolean retainLineNumbers) {
+            this.block = block;
+            this.cb = cb;
+            this.dynamicSlots = dynamicSlots;
+            this.nextTempSlot = baseTempSlot;
+            this.blockLabels = blockLabels;
+            this.nextConsecutiveBlockRef = nextConsecutiveBlockRef;
+            this.nextConsecutiveBlock = nextConsecutiveBlock;
+            this.retainLineNumbers = retainLineNumbers;
+
+            final List<Map.Entry<StackSlot, StackSlotNode>> sortedEntry = new ArrayList<>(block.stackSlots().entrySet());
+            sortedEntry.sort(Comparator.comparingInt(e -> e.getKey().index()));
+            this.entryStackSlots = new ArrayList<>(sortedEntry.size());
+            for (final Map.Entry<StackSlot, StackSlotNode> e : sortedEntry) {
+                this.entryStackSlots.add(e.getValue());
+            }
+        }
+
+        void emit() {
+            scanBlock();
+            planSpills();
+            emitBlock();
+        }
+
+        private Node canonical(final Node n) {
+            if (n instanceof InitializedNode in) {
+                final InitializedNode alias = canonicalInitAlias.get(in);
+                return alias != null ? alias : in;
+            }
+            return n;
+        }
+
+        private int useCount(final Node n) {
+            return useCounts.getOrDefault(canonical(n), Integer.valueOf(0)).intValue();
+        }
+
+        private static boolean isPureConstant(final Node n) {
+            return n instanceof ConstantNode || n instanceof ConstantInstructionNode;
+        }
+
+        private static boolean isValueProducing(final InstructionNode inst) {
+            return !inst.isVoid() && !(inst instanceof GotoInstructionNode) && !(inst instanceof BranchInstructionNode)
+                    && !(inst instanceof SwitchInstructionNode) && !(inst instanceof ReturnInstructionNode)
+                    && !(inst instanceof ThrowInstructionNode);
+        }
+
+        private static boolean isTerminator(final InstructionNode inst) {
+            return inst instanceof GotoInstructionNode || inst instanceof BranchInstructionNode
+                    || inst instanceof SwitchInstructionNode || inst instanceof ReturnInstructionNode
+                    || inst instanceof ThrowInstructionNode;
+        }
+
+        private void scanBlock() {
+            for (final InstructionNode inst : block.instructions()) {
+                blockInstructions.add(inst);
+            }
+            for (final InstructionNode inst : block.instructions()) {
+                scanInstruction(inst);
+            }
+
+            // Account for fallthrough values expected by the consecutive block
+            final InstructionNode term = block.terminator();
+            final boolean fallsThrough = term == null || !isTerminator(term);
+            if (fallsThrough && nextConsecutiveBlock != null && !nextConsecutiveBlock.stackSlots().isEmpty()) {
+                final int needed = nextConsecutiveBlock.stackSlots().size();
+                final List<Node> candidates = new ArrayList<>();
+                for (final StackSlotNode ssn : entryStackSlots) {
+                    if (useCount(ssn) == 0) {
+                        candidates.add(ssn);
+                    }
+                }
+                for (final InstructionNode inst : block.instructions()) {
+                    if (isValueProducing(inst) && useCount(inst) == 0) {
+                        candidates.add(inst);
+                    } else if (inst instanceof InvokeInstructionNode ii && "<init>".equals(ii.name())) {
+                        final InitializedNode canonInit = canonicalInitByInvoke.get(ii);
+                        if (canonInit != null && useCount(canonInit) == 0) {
+                            candidates.add(canonInit);
+                        }
+                    }
+                }
+                final int start = Math.max(0, candidates.size() - needed);
+                for (int i = start; i < candidates.size(); i++) {
+                    final Node out = candidates.get(i);
+                    fallthroughOutputs.add(out);
+                    useCounts.merge(out, 1, Integer::sum);
+                }
+            }
+        }
+
+        private void scanInstruction(final InstructionNode inst) {
+            if (inst instanceof InvokeInstructionNode ii && "<init>".equals(ii.name())
+                    && ii.receiverNode() instanceof NewObjectInstructionNode no
+                    && blockInstructions.contains(no)) {
+                initInvokeByNew.put(no, ii);
+            }
+            if (inst instanceof BranchInstructionNode bi) {
+                if (bi.targetArgs().equals(bi.elseArgs())) {
+                    for (final Node arg : sortedArgValues(bi.targetArgs())) {
+                        countEdge(arg);
+                    }
+                } else {
+                    for (final Node arg : sortedArgValues(bi.targetArgs())) {
+                        countEdge(arg);
+                        if (!isPureConstant(arg)) {
+                            needsSpill.add(canonical(arg));
+                        }
+                    }
+                    for (final Node arg : sortedArgValues(bi.elseArgs())) {
+                        countEdge(arg);
+                        if (!isPureConstant(arg)) {
+                            needsSpill.add(canonical(arg));
+                        }
+                    }
+                }
+            } else if (inst instanceof SwitchInstructionNode sw) {
+                if (allCasesShareArgs(sw)) {
+                    for (final Node arg : sortedArgValues(sw.defaultArgs())) {
+                        countEdge(arg);
+                    }
+                } else {
+                    for (final Node arg : sortedArgValues(sw.defaultArgs())) {
+                        countEdge(arg);
+                        if (!isPureConstant(arg)) {
+                            needsSpill.add(canonical(arg));
+                        }
+                    }
+                    for (final SwitchCase sc : sw.cases()) {
+                        for (final Node arg : sortedArgValues(sc.targetArgs())) {
+                            countEdge(arg);
+                            if (!isPureConstant(arg)) {
+                                needsSpill.add(canonical(arg));
+                            }
+                        }
+                    }
+                }
+            }
+            for (final Node op : operandsOf(inst)) {
+                countEdge(op);
+            }
+        }
+
+        private void countEdge(final Node rawChild) {
+            if (rawChild == null) {
+                return;
+            }
+            if (rawChild instanceof InitializedNode in) {
+                final InitializedNode canon = canonicalInitByInvoke.computeIfAbsent(in.initInvokeNode(), _ -> in);
+                canonicalInitAlias.put(in, canon);
+                useCounts.merge(canon, 1, Integer::sum);
+                return;
+            }
+            useCounts.merge(rawChild, 1, Integer::sum);
+            if (!blockInstructions.contains(rawChild) && scannedSubtrees.add(rawChild)
+                    && rawChild instanceof InstructionNode childInst) {
+                scanInstruction(childInst);
+            }
+        }
+
+        private static boolean allCasesShareArgs(final SwitchInstructionNode sw) {
+            final Map<StackSlot, Node> def = sw.defaultArgs();
+            for (final SwitchCase sc : sw.cases()) {
+                if (!def.equals(sc.targetArgs())) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        private void planSpills() {
+            // Any non-constant node used more than once must be spilled (unless handled inline via spill)
+            for (final Map.Entry<Node, Integer> entry : useCounts.entrySet()) {
+                final Node n = entry.getKey();
+                if (entry.getValue().intValue() > 1 && (!isPureConstant(n) || blockInstructions.contains(n))) {
+                    needsSpill.add(n);
+                }
+            }
+
+            // Fixed-point simulation to detect stack order mismatches requiring spills
+            boolean changed = true;
+            while (changed) {
+                changed = false;
+                final List<Node> simStack = new ArrayList<>();
+                boolean anyEntrySpilled = false;
+                for (final StackSlotNode ssn : entryStackSlots) {
+                    if (needsSpill.contains(ssn)) {
+                        anyEntrySpilled = true;
+                        break;
+                    }
+                }
+                if (anyEntrySpilled) {
+                    for (final StackSlotNode ssn : entryStackSlots) {
+                        if (needsSpill.add(ssn)) {
+                            changed = true;
+                        }
+                    }
+                } else {
+                    simStack.addAll(entryStackSlots);
+                }
+
+                for (final InstructionNode inst : block.instructions()) {
+                    if (inst instanceof InvokeInstructionNode ii && "<init>".equals(ii.name())
+                            && ii.receiverNode() instanceof NewObjectInstructionNode no) {
+                        final InitializedNode canonInit = canonicalInitByInvoke.get(ii);
+                        final boolean initHasUses = canonInit != null && useCount(canonInit) > 0;
+                        final List<Node> evalOps = new ArrayList<>();
+                        if (blockInstructions.contains(no)) {
+                            collectEvalLeaves(no, simStack, evalOps);
+                        }
+                        for (final Node arg : ii.arguments()) {
+                            collectEvalLeaves(arg, simStack, evalOps);
+                        }
+                        if (consumeFromSimStack(simStack, evalOps)) {
+                            changed = true;
+                        }
+                        if (initHasUses && !needsSpill.contains(canonInit)) {
+                            simStack.add(canonInit);
+                        }
+                        continue;
+                    }
+
+                    if (inst instanceof NewObjectInstructionNode no && initInvokeByNew.containsKey(no)) {
+                        final InvokeInstructionNode initInvoke = initInvokeByNew.get(no);
+                        final InitializedNode canonInit = canonicalInitByInvoke.get(initInvoke);
+                        final boolean initHasUses = canonInit != null && useCount(canonInit) > 0;
+                        if (initHasUses && !needsSpill.contains(canonInit)) {
+                            simStack.add(canonInit);
+                        }
+                        simStack.add(no);
+                        continue;
+                    }
+
+                    final List<Node> evalOps = new ArrayList<>();
+                    if (inst instanceof BranchInstructionNode bi && bi.targetArgs().equals(bi.elseArgs())) {
+                        for (final Node arg : sortedArgValues(bi.targetArgs())) {
+                            collectEvalLeaves(arg, simStack, evalOps);
+                        }
+                    } else if (inst instanceof SwitchInstructionNode sw && allCasesShareArgs(sw)) {
+                        for (final Node arg : sortedArgValues(sw.defaultArgs())) {
+                            collectEvalLeaves(arg, simStack, evalOps);
+                        }
+                    }
+                    for (final Node op : operandsOf(inst)) {
+                        collectEvalLeaves(op, simStack, evalOps);
+                    }
+                    if (consumeFromSimStack(simStack, evalOps)) {
+                        changed = true;
+                    }
+
+                    if (isValueProducing(inst) && useCount(inst) > 0 && !needsSpill.contains(inst)) {
+                        simStack.add(inst);
+                    }
+                }
+
+                // Fallthrough outputs must match the top of simStack in order
+                if (!fallthroughOutputs.isEmpty()) {
+                    if (consumeFromSimStack(simStack, fallthroughOutputs)) {
+                        changed = true;
+                    }
+                }
+            }
+        }
+
+        private void collectEvalLeaves(final Node rawNode, final List<Node> simStack, final List<Node> out) {
+            final Node node = canonical(rawNode);
+            if (node == null) {
+                return;
+            }
+            if (needsSpill.contains(node) || indexOfIdentity(simStack, node) >= 0 || blockInstructions.contains(node)
+                    || !(node instanceof InstructionNode childInst)) {
+                out.add(node);
+                return;
+            }
+            for (final Node op : operandsOf(childInst)) {
+                collectEvalLeaves(op, simStack, out);
+            }
+        }
+
+        private boolean consumeFromSimStack(final List<Node> simStack, final List<Node> evalOps) {
+            boolean changed = false;
+            int firstNotOnStack = 0;
+            while (firstNotOnStack < evalOps.size()
+                    && indexOfIdentity(simStack, evalOps.get(firstNotOnStack)) >= 0) {
+                firstNotOnStack++;
+            }
+            // Any operand after a non-stack operand cannot stay on stack
+            for (int j = firstNotOnStack + 1; j < evalOps.size(); j++) {
+                final Node op = evalOps.get(j);
+                if (indexOfIdentity(simStack, op) >= 0 && needsSpill.add(op)) {
+                    changed = true;
+                }
+            }
+            if (firstNotOnStack == 0) {
+                return changed;
+            }
+            boolean matchesTop = simStack.size() >= firstNotOnStack;
+            if (matchesTop) {
+                final int base = simStack.size() - firstNotOnStack;
+                for (int i = 0; i < firstNotOnStack; i++) {
+                    if (simStack.get(base + i) != evalOps.get(i)) {
+                        matchesTop = false;
+                        break;
+                    }
+                }
+            }
+            if (matchesTop) {
+                for (int i = 0; i < firstNotOnStack; i++) {
+                    simStack.removeLast();
+                }
+            } else {
+                for (int i = 0; i < firstNotOnStack; i++) {
+                    if (needsSpill.add(evalOps.get(i))) {
+                        changed = true;
+                    }
+                }
+            }
+            return changed;
+        }
+
+        private static int indexOfIdentity(final List<Node> list, final Node target) {
+            for (int i = 0; i < list.size(); i++) {
+                if (list.get(i) == target) {
+                    return i;
+                }
+            }
+            return -1;
+        }
+
+        private int spillSlotFor(final Node node) {
+            final Node canon = canonical(node);
+            final Integer existing = spillSlots.get(canon);
+            if (existing != null) {
+                return existing.intValue();
+            }
+            final int slot = nextTempSlot;
+            nextTempSlot += Math.max(1, canon.type().slotSize());
+            spillSlots.put(canon, Integer.valueOf(slot));
+            return slot;
+        }
+
+        private void emitBlock() {
+            boolean anyEntrySpilled = false;
+            for (final StackSlotNode ssn : entryStackSlots) {
+                if (needsSpill.contains(ssn)) {
+                    anyEntrySpilled = true;
+                    break;
+                }
+            }
+            if (anyEntrySpilled) {
+                for (int i = entryStackSlots.size() - 1; i >= 0; i--) {
+                    final StackSlotNode ssn = entryStackSlots.get(i);
+                    cb.storeLocal(ssn.typeKind(), spillSlotFor(ssn));
+                }
+            } else {
+                liveStack.addAll(entryStackSlots);
+            }
+
+            for (final InstructionNode inst : block.instructions()) {
+                if (retainLineNumbers && inst.location().startLineNumber() > 0) {
+                    cb.lineNumber(inst.location().startLineNumber());
+                }
+                emitTopInstruction(inst);
+            }
+
+            // Ensure fallthrough stack outputs are on the JVM stack in order
+            if (!fallthroughOutputs.isEmpty()) {
+                emitOperands(fallthroughOutputs);
+            }
+        }
+
+        private void emitTopInstruction(final InstructionNode node) {
+            switch (node) {
+                case StoreInstructionNode si -> {
+                    emitOperand(si.valueNode());
+                    final int slot = resolvePhysicalIndex(si.slot(), dynamicSlots);
+                    cb.storeLocal(si.slot().typeKind(), slot);
+                }
+                case ArrayStoreInstructionNode as -> {
+                    emitOperands(List.of(as.arrayNode(), as.indexNode(), as.valueNode()));
+                    emitArrayStore(as.opcode(), cb);
+                }
+                case IncrementInstructionNode ii -> {
+                    final int slot = resolvePhysicalIndex(ii.slot(), dynamicSlots);
+                    cb.iinc(slot, ii.increment());
+                }
+                case FieldInstructionNode fi when fi.opcode() == Opcode.PUTFIELD || fi.opcode() == Opcode.PUTSTATIC -> {
+                    if (fi.opcode() == Opcode.PUTFIELD) {
+                        emitOperands(List.of(fi.receiverNode(), fi.valueNode()));
+                    } else {
+                        emitOperand(fi.valueNode());
+                    }
+                    cb.fieldAccess(fi.opcode(), fi.owner(), fi.name(), fi.fieldType().classDesc());
+                }
+                case ReturnInstructionNode ri -> {
+                    if (ri.returnValueNode() != null) {
+                        emitOperand(ri.returnValueNode());
+                    }
+                    if (ri.opcode() == Opcode.RETURN) {
+                        cb.return_();
+                    } else {
+                        final TypeKind tk = switch (ri.opcode()) {
+                            case IRETURN -> TypeKind.INT;
+                            case LRETURN -> TypeKind.LONG;
+                            case FRETURN -> TypeKind.FLOAT;
+                            case DRETURN -> TypeKind.DOUBLE;
+                            case ARETURN -> TypeKind.REFERENCE;
+                            default -> TypeKind.VOID;
+                        };
+                        cb.return_(tk);
+                    }
+                }
+                case GotoInstructionNode gi -> {
+                    emitOperands(sortedArgValues(gi.targetArgs()));
+                    final Label targetLbl = requireLabel(gi.targetBlock());
+                    if (gi.targetBlock() != nextConsecutiveBlockRef) {
+                        cb.goto_(targetLbl);
+                    }
+                }
+                case BranchInstructionNode bi -> {
+                    final Label targetLbl = requireLabel(bi.targetBlock());
+                    final Label elseLbl = bi.elseBlock() != null ? requireLabel(bi.elseBlock()) : null;
+                    if (bi.targetArgs().equals(bi.elseArgs())) {
+                        final List<Node> ops = new ArrayList<>(bi.targetArgs().size() + 2);
+                        ops.addAll(sortedArgValues(bi.targetArgs()));
+                        ops.add(bi.leftNode());
+                        if (bi.isTwoOperand()) {
+                            ops.add(bi.rightNode());
+                        }
+                        emitOperands(ops);
+                        cb.branch(bi.opcode(), targetLbl);
+                        if (bi.elseBlock() != null && bi.elseBlock() != nextConsecutiveBlockRef) {
+                            cb.goto_(elseLbl);
+                        }
+                    } else {
+                        final Label trueTrampoline = cb.newLabel();
+                        emitBranchOperands(bi);
+                        cb.branch(bi.opcode(), trueTrampoline);
+                        emitTargetArgs(bi.elseArgs());
+                        final Label falseDest = elseLbl != null
+                                ? elseLbl
+                                : (nextConsecutiveBlockRef != null ? blockLabels.get(nextConsecutiveBlockRef) : null);
+                        if (falseDest != null) {
+                            cb.goto_(falseDest);
+                        }
+                        cb.labelBinding(trueTrampoline);
+                        emitTargetArgs(bi.targetArgs());
+                        cb.goto_(targetLbl);
+                    }
+                }
+                case SwitchInstructionNode sw -> {
+                    final Label defLbl = requireLabel(sw.defaultBlock());
+                    final boolean sharedArgs = allCasesShareArgs(sw);
+                    if (sharedArgs) {
+                        final List<Node> ops = new ArrayList<>(sw.defaultArgs().size() + 1);
+                        ops.addAll(sortedArgValues(sw.defaultArgs()));
+                        ops.add(sw.keyNode());
+                        emitOperands(ops);
+                        final List<java.lang.classfile.instruction.SwitchCase> classfileCases = new ArrayList<>(
+                                sw.cases().size());
+                        for (final SwitchCase sc : sw.cases()) {
+                            classfileCases.add(java.lang.classfile.instruction.SwitchCase.of(sc.caseValue(),
+                                    requireLabel(sc.targetBlock())));
+                        }
+                        emitSwitchOpcode(sw, defLbl, classfileCases);
+                    } else {
+                        emitOperand(sw.keyNode());
+                        final Label defTrampoline = sw.defaultArgs().isEmpty() ? defLbl : cb.newLabel();
+                        final List<java.lang.classfile.instruction.SwitchCase> classfileCases = new ArrayList<>(
+                                sw.cases().size());
+                        final List<Map.Entry<Label, SwitchCase>> caseTrampolines = new ArrayList<>();
+                        for (final SwitchCase sc : sw.cases()) {
+                            final Label realCaseLbl = requireLabel(sc.targetBlock());
+                            if (sc.targetArgs().isEmpty()) {
+                                classfileCases.add(java.lang.classfile.instruction.SwitchCase.of(sc.caseValue(), realCaseLbl));
+                            } else {
+                                final Label tramp = cb.newLabel();
+                                classfileCases.add(java.lang.classfile.instruction.SwitchCase.of(sc.caseValue(), tramp));
+                                caseTrampolines.add(Map.entry(tramp, sc));
+                            }
+                        }
+                        emitSwitchOpcode(sw, defTrampoline, classfileCases);
+                        if (!sw.defaultArgs().isEmpty()) {
+                            cb.labelBinding(defTrampoline);
+                            emitTargetArgs(sw.defaultArgs());
+                            cb.goto_(defLbl);
+                        }
+                        for (final Map.Entry<Label, SwitchCase> entry : caseTrampolines) {
+                            cb.labelBinding(entry.getKey());
+                            emitTargetArgs(entry.getValue().targetArgs());
+                            cb.goto_(requireLabel(entry.getValue().targetBlock()));
+                        }
+                    }
+                }
+                case MonitorInstructionNode mi -> {
+                    emitOperand(mi.objectNode());
+                    if (mi.opcode() == Opcode.MONITORENTER) {
+                        cb.monitorenter();
+                    } else {
+                        cb.monitorexit();
+                    }
+                }
+                case NopInstructionNode _ -> cb.nop();
+                case ThrowInstructionNode ti -> {
+                    emitOperand(ti.exceptionNode());
+                    cb.athrow();
+                }
+                case InvokeInstructionNode ii when "<init>".equals(ii.name())
+                        && ii.receiverNode() instanceof NewObjectInstructionNode no -> {
+                    final InitializedNode canonInit = canonicalInitByInvoke.get(ii);
+                    final boolean initHasUses = canonInit != null && useCount(canonInit) > 0;
+                    if (blockInstructions.contains(no)) {
+                        final List<Node> ops = new ArrayList<>(1 + ii.arguments().size());
+                        ops.add(no);
+                        ops.addAll(ii.arguments());
+                        emitOperands(ops);
+                    } else {
+                        cb.new_(no.classDesc());
+                        if (initHasUses) {
+                            cb.dup();
+                            liveStack.add(canonInit);
+                        }
+                        emitOperands(ii.arguments());
+                    }
+                    cb.invoke(ii.opcode(), ii.owner(), ii.name(), ii.methodType().toMethodTypeDesc(), ii.isInterface());
+                    if (initHasUses && needsSpill.contains(canonInit)) {
+                        if (!liveStack.isEmpty() && liveStack.getLast() == canonInit) {
+                            liveStack.removeLast();
+                        }
+                        cb.storeLocal(TypeKind.REFERENCE, spillSlotFor(canonInit));
+                    }
+                }
+                case NewObjectInstructionNode no when initInvokeByNew.containsKey(no) -> {
+                    final InvokeInstructionNode initInvoke = initInvokeByNew.get(no);
+                    final InitializedNode canonInit = canonicalInitByInvoke.get(initInvoke);
+                    final boolean initHasUses = canonInit != null && useCount(canonInit) > 0;
+                    cb.new_(no.classDesc());
+                    if (initHasUses) {
+                        cb.dup();
+                        liveStack.add(canonInit);
+                    }
+                    liveStack.add(no);
+                }
+                default -> {
+                    emitNodeOperation(node);
+                    if (isValueProducing(node)) {
+                        if (useCount(node) == 0) {
+                            if (node.type().slotSize() == 2) {
+                                cb.pop2();
+                            } else {
+                                cb.pop();
+                            }
+                        } else if (needsSpill.contains(node)) {
+                            cb.storeLocal(node.typeKind(), spillSlotFor(node));
+                        } else {
+                            liveStack.add(node);
+                        }
+                    }
+                }
+            }
+        }
+
+        private void emitBranchOperands(final BranchInstructionNode bi) {
+            if (bi.isTwoOperand()) {
+                emitOperands(List.of(bi.leftNode(), bi.rightNode()));
+            } else {
+                emitOperand(bi.leftNode());
+            }
+        }
+
+        private void emitOperands(final List<Node> ops) {
+            if (ops.isEmpty()) {
+                return;
+            }
+            int stackMatch = 0;
+            if (!liveStack.isEmpty()) {
+                final int maxMatch = Math.min(ops.size(), liveStack.size());
+                for (int len = maxMatch; len >= 1; len--) {
+                    boolean ok = true;
+                    final int base = liveStack.size() - len;
+                    for (int i = 0; i < len; i++) {
+                        final Node op = canonical(ops.get(i));
+                        if (spillSlots.containsKey(op) || liveStack.get(base + i) != op) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if (ok) {
+                        stackMatch = len;
+                        break;
+                    }
+                }
+                for (int i = 0; i < stackMatch; i++) {
+                    liveStack.removeLast();
+                }
+            }
+            for (int i = stackMatch; i < ops.size(); i++) {
+                emitOperand(ops.get(i));
+            }
+        }
+
+        private void emitSwitchOpcode(final SwitchInstructionNode sw, final Label defLbl,
+                final List<java.lang.classfile.instruction.SwitchCase> classfileCases) {
+            if (sw instanceof TableSwitchInstructionNode tsi) {
+                cb.tableswitch(tsi.lowValue(), tsi.highValue(), defLbl, classfileCases);
+            } else {
+                cb.lookupswitch(defLbl, classfileCases);
+            }
+        }
+
+        private Label requireLabel(final BlockRef target) {
+            final Label lbl = blockLabels.get(target);
+            if (lbl == null) {
+                throw new UnresolvedTargetException("Unresolved target block reference: " + target);
+            }
+            return lbl;
+        }
+
+        private void emitTargetArgs(final Map<StackSlot, Node> targetArgs) {
+            emitOperands(sortedArgValues(targetArgs));
+        }
+
+        private void emitOperand(final Node rawExpr) {
+            if (rawExpr == null) {
+                return;
+            }
+            final Node expr = canonical(rawExpr);
+            final Integer spill = spillSlots.get(expr);
+            if (spill != null) {
+                cb.loadLocal(expr.typeKind(), spill.intValue());
+                return;
+            }
+            if (!liveStack.isEmpty() && liveStack.getLast() == expr) {
+                liveStack.removeLast();
+                return;
+            }
+            if (expr instanceof StackSlotNode) {
+                return;
+            }
+            emitNodeOperation(expr);
+            if (needsSpill.contains(expr)) {
+                if (expr.type().slotSize() == 2) {
+                    cb.dup2();
+                } else {
+                    cb.dup();
+                }
+                cb.storeLocal(expr.typeKind(), spillSlotFor(expr));
+            }
+        }
+
+        private void emitNodeOperation(final Node expr) {
+            switch (expr) {
+                case LocalSlotNode lsn -> {
+                    final int slot = resolvePhysicalIndex(lsn.slot(), dynamicSlots);
+                    cb.loadLocal(lsn.slot().typeKind(), slot);
+                }
+                case LoadInstructionNode li -> {
+                    final int slot = resolvePhysicalIndex(li.slot(), dynamicSlots);
+                    cb.loadLocal(li.slot().typeKind(), slot);
+                }
+                case ConstantNode cn -> {
+                    switch (cn.value()) {
+                        case null -> cb.aconst_null();
+                        case Integer i -> cb.loadConstant(i.intValue());
+                        case Long l -> cb.loadConstant(l.longValue());
+                        case Float f -> cb.loadConstant(f.floatValue());
+                        case Double d -> cb.loadConstant(d.doubleValue());
+                        case ConstantDesc cd -> cb.loadConstant(cd);
+                        default -> throw new IllegalArgumentException("Unsupported constant value: " + cn.value());
+                    }
+                }
+                case ConstantInstructionNode ci -> {
+                    if (ci.opcode() == Opcode.ACONST_NULL) {
+                        cb.aconst_null();
+                    } else if (ci.constantValue() != null) {
+                        cb.loadConstant(ci.constantValue());
+                    }
+                }
+                case BinaryOperatorInstructionNode bo -> {
+                    emitOperands(List.of(bo.leftNode(), bo.rightNode()));
+                    emitBinaryOp(bo.opcode(), cb);
+                }
+                case UnaryOperatorInstructionNode uo -> {
+                    emitOperand(uo.operandNode());
+                    emitUnaryOp(uo.opcode(), cb);
+                }
+                case ConvertInstructionNode ci -> {
+                    emitOperand(ci.operandNode());
+                    cb.conversion(ci.fromType(), ci.toType());
+                }
+                case ArrayLoadInstructionNode al -> {
+                    emitOperands(List.of(al.arrayNode(), al.indexNode()));
+                    cb.arrayLoad(al.typeKind());
+                }
+                case ArrayLengthInstructionNode al -> {
+                    emitOperand(al.arrayNode());
+                    cb.arraylength();
+                }
+                case FieldInstructionNode fi -> {
+                    if (fi.opcode() == Opcode.GETFIELD) {
+                        emitOperand(fi.receiverNode());
+                    }
+                    cb.fieldAccess(fi.opcode(), fi.owner(), fi.name(), fi.fieldType().classDesc());
+                }
+                case InvokeInstructionNode ii -> {
+                    if (ii.receiverNode() != null) {
+                        final List<Node> ops = new ArrayList<>(1 + ii.arguments().size());
+                        ops.add(ii.receiverNode());
+                        ops.addAll(ii.arguments());
+                        emitOperands(ops);
+                    } else {
+                        emitOperands(ii.arguments());
+                    }
+                    cb.invoke(ii.opcode(), ii.owner(), ii.name(), ii.methodType().toMethodTypeDesc(), ii.isInterface());
+                }
+                case InvokeDynamicInstructionNode idi -> {
+                    emitOperands(idi.arguments());
+                    cb.invokedynamic(DynamicCallSiteDesc.of(idi.bootstrapMethod(), idi.name(),
+                            idi.methodType().toMethodTypeDesc(), idi.bootstrapArgs().toArray(ConstantDesc[]::new)));
+                }
+                case TypeCheckInstructionNode tc -> {
+                    emitOperand(tc.targetNode());
+                    if (tc.isInstanceOf()) {
+                        cb.instanceOf(tc.targetClass());
+                    } else {
+                        cb.checkcast(tc.targetClass());
+                    }
+                }
+                case NewObjectInstructionNode no -> cb.new_(no.classDesc());
+                case NewArrayInstructionNode na -> {
+                    emitOperand(na.lengthNode());
+                    if (na.opcode() == Opcode.NEWARRAY) {
+                        cb.newarray(na.componentType().typeKind());
+                    } else {
+                        cb.anewarray(na.componentType().classDesc());
+                    }
+                }
+                case NewMultiArrayInstructionNode nma -> {
+                    emitOperands(nma.dimensionNodes());
+                    cb.multianewarray(nma.arrayDesc(), nma.dimensions());
+                }
+                default -> {
+                }
+            }
+        }
     }
 
     /// Emits a binary arithmetic or comparison bytecode instruction into a [CodeBuilder].

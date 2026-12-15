@@ -294,6 +294,11 @@ public abstract sealed class JavaType {
         return appendGenericSignature(new StringBuilder()).toString();
     }
 
+    /// {@return {@code true} if this type requires a JVM generic signature attribute (such as parameterized classes or type variables)}
+    public boolean hasGenericSignature() {
+        return false;
+    }
+
     /// Appends the generic signature fragment for this type to the given string builder.
     ///
     /// @param b the string builder (must not be {@code null})
@@ -870,6 +875,11 @@ public abstract sealed class JavaType {
         }
 
         @Override
+        public boolean hasGenericSignature() {
+            return componentType.hasGenericSignature();
+        }
+
+        @Override
         protected ClassDesc computeClassDesc() {
             return componentType.classDesc().arrayType();
         }
@@ -1069,6 +1079,11 @@ public abstract sealed class JavaType {
         }
 
         @Override
+        public boolean hasGenericSignature() {
+            return true;
+        }
+
+        @Override
         public boolean equals(final Object obj) {
             return obj instanceof TypeVariable other && equals(other);
         }
@@ -1124,6 +1139,11 @@ public abstract sealed class JavaType {
         /// {@return {@code true} if this class type has type arguments}
         public boolean isParameterized() {
             return !typeArguments.isEmpty();
+        }
+
+        @Override
+        public boolean hasGenericSignature() {
+            return isParameterized();
         }
 
         /// {@return a copy of this class type with the specified type arguments}
@@ -1274,6 +1294,11 @@ public abstract sealed class JavaType {
         @Override
         protected ClassDesc computeClassDesc() {
             return ClassDesc.of(enclosing.classDesc().packageName(), enclosing.classDesc().displayName() + "$" + simpleName);
+        }
+
+        @Override
+        public boolean hasGenericSignature() {
+            return isParameterized() || enclosing.hasGenericSignature();
         }
 
         @Override
