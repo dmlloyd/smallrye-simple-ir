@@ -1,7 +1,6 @@
 package io.smallrye.simple_ir;
 
 import java.lang.classfile.Attributes;
-import java.lang.classfile.ClassFileBuilder;
 import java.lang.classfile.ClassHierarchyResolver;
 import java.lang.classfile.CodeBuilder;
 import java.lang.classfile.CodeElement;
@@ -129,11 +128,17 @@ public final class SimpleIR {
     /// The cache mapping class descriptor strings to canonical {@link JavaType} instances.
     private final ConcurrentMap<String, JavaType> typeCache = new ConcurrentHashMap<>();
 
+    /// The cache mapping non-static member {@link Class} objects to canonical {@link JavaType.InnerClass} instances.
+    private final ConcurrentMap<Class<?>, JavaType> memberClassCache = new ConcurrentHashMap<>();
+
     /// The cache mapping signature strings to canonical {@link JavaType} instances.
     private final ConcurrentMap<String, JavaType> signatureTypeCache = new ConcurrentHashMap<>();
 
     /// The cache mapping method type descriptors to canonical {@link JavaMethodType} instances.
     private final ConcurrentMap<MethodTypeDesc, JavaMethodType> methodTypeCache = new ConcurrentHashMap<>();
+
+    /// The cache mapping generic method signature strings to canonical {@link JavaMethodType} instances.
+    private final ConcurrentMap<String, JavaMethodType> methodSignatureCache = new ConcurrentHashMap<>();
 
     /// Whether line numbers should be retained during bytecode processing.
     private final boolean retainLineNumbers;
@@ -215,9 +220,17 @@ public final class SimpleIR {
     ///
     /// @param clazz the class object (must not be {@code null})
     /// @return the cached Java type
+    /// @throws IllegalArgumentException if {@code clazz} has no nominal class descriptor (such as a hidden class)
     public JavaType typeOf(final Class<?> clazz) {
         Assert.checkNotNullParam("clazz", clazz);
-        return typeOf(clazz.describeConstable().orElseThrow());
+        if (clazz.isArray()) {
+            return typeOf(clazz.getComponentType()).arrayType();
+        }
+        if (clazz.isMemberClass() && !Modifier.isStatic(clazz.getModifiers())) {
+            return memberClassCache.computeIfAbsent(clazz, JavaType::of);
+        }
+        return typeOf(clazz.describeConstable()
+                .orElseThrow(() -> new IllegalArgumentException("Class has no nominal descriptor: " + clazz)));
     }
 
     /// Parses and caches a generic type signature string into a [JavaType].
@@ -253,7 +266,10 @@ public final class SimpleIR {
     /// @return the cached Java method type
     public JavaMethodType methodTypeOf(final MethodModel method) {
         Assert.checkNotNullParam("method", method);
-        return JavaMethodType.of(method);
+        return method.findAttribute(Attributes.signature())
+                .map(sigAttr -> methodSignatureCache.computeIfAbsent(sigAttr.signature().stringValue(),
+                        _ -> JavaMethodType.of(method)))
+                .orElseGet(() -> methodTypeOf(method.methodTypeSymbol()));
     }
 
     /// Reads a method's [CodeModel] into a [MethodBody] using this session.
@@ -264,31 +280,42 @@ public final class SimpleIR {
     public MethodBody read(final CodeModel codeModel) {
         Assert.checkNotNullParam("codeModel", codeModel);
         final MethodModel parentMethod = codeModel.parent().orElse(null);
+        final CodeAttribute codeAttr = codeModel instanceof CodeAttribute ca ? ca : null;
+        final RuntimeVisibleTypeAnnotationsAttribute visAnns = retainTypeAnnotations
+                ? codeModel.findAttribute(Attributes.runtimeVisibleTypeAnnotations()).orElse(null)
+                : null;
+        final RuntimeInvisibleTypeAnnotationsAttribute invisAnns = retainTypeAnnotations
+                ? codeModel.findAttribute(Attributes.runtimeInvisibleTypeAnnotations()).orElse(null)
+                : null;
+        return readElements(codeModel.elementList(), codeModel.exceptionHandlers(), codeAttr, parentMethod, visAnns,
+                invisAnns);
+    }
+
+    private MethodBody readElements(final List<CodeElement> elements, final List<ExceptionCatch> exceptionHandlers,
+            final CodeAttribute codeAttr, final MethodModel parentMethod,
+            final RuntimeVisibleTypeAnnotationsAttribute visAnns,
+            final RuntimeInvisibleTypeAnnotationsAttribute invisAnns) {
         final JavaMethodType methodType = parentMethod != null ? methodTypeOf(parentMethod)
                 : JavaMethodType.of(JavaTypes.JT_VOID);
-        final int accessFlags = parentMethod != null ? parentMethod.flags().flagsMask() : 0;
-        final ClassDesc declaringClass = codeModel.parent()
-                .flatMap(MethodModel::parent)
-                .map(cm -> cm.thisClass().asSymbol())
-                .orElse(null);
+        final int accessFlags = parentMethod != null ? parentMethod.flags().flagsMask() : Modifier.STATIC;
+        final ClassDesc declaringClass = parentMethod != null
+                ? parentMethod.parent().map(cm -> cm.thisClass().asSymbol()).orElse(null)
+                : null;
 
-        // Collect upfront local slot type annotations from CodeModel attributes
+        // Collect upfront local slot type annotations from attributes
         final List<List<TypeAnnotationEntry>> slotTypeAnnotations = new ArrayList<>();
         if (retainTypeAnnotations) {
-            codeModel.findAttribute(Attributes.runtimeVisibleTypeAnnotations()).ifPresent(attr -> {
-                for (final TypeAnnotation ta : attr.annotations()) {
+            if (visAnns != null) {
+                for (final TypeAnnotation ta : visAnns.annotations()) {
                     collectSlotTypeAnnotations(slotTypeAnnotations, ta, true);
                 }
-            });
-            codeModel.findAttribute(Attributes.runtimeInvisibleTypeAnnotations()).ifPresent(attr -> {
-                for (final TypeAnnotation ta : attr.annotations()) {
+            }
+            if (invisAnns != null) {
+                for (final TypeAnnotation ta : invisAnns.annotations()) {
                     collectSlotTypeAnnotations(slotTypeAnnotations, ta, false);
                 }
-            });
+            }
         }
-
-        final CodeAttribute codeAttr = codeModel instanceof CodeAttribute ca ? ca : null;
-        final List<CodeElement> elements = codeModel.elementList();
 
         // Pre-collect LVT and LVTT entries so parameter and local variable metadata are available before simulation
         final List<LocalVariable> rawLocalVars = new ArrayList<>();
@@ -316,7 +343,7 @@ public final class SimpleIR {
 
         int formalSlotIdx = 0;
         final LocalSlot thisSlot;
-        if (!isStatic) {
+        if (parentMethod != null && !isStatic) {
             final JavaType baseThis = declaringClass != null ? JavaType.ofClass(declaringClass) : JavaTypes.JT_OBJECT;
             final LocalVariable thisLv = findPrimaryLocalVar(rawLocalVars, formalSlotIdx, codeAttr);
             final String thisName = thisLv != null ? thisLv.name().stringValue() : "this";
@@ -330,23 +357,25 @@ public final class SimpleIR {
             thisSlot = null;
         }
 
-        for (int i = 0; i < methodType.parameterCount(); i++) {
-            final JavaType pType = methodType.parameterType(i);
-            final LocalVariable paramLv = findPrimaryLocalVar(rawLocalVars, formalSlotIdx, codeAttr);
-            final String paramName = paramLv != null ? paramLv.name().stringValue() : "arg" + i;
-            JavaType resolvedType = pType;
-            if (paramLv != null) {
-                final Signature sig = typeSignatures.get(paramName + "#" + formalSlotIdx);
-                if (sig != null && !pType.hasGenericSignature()) {
-                    resolvedType = fromSignature(sig);
+        if (parentMethod != null) {
+            for (int i = 0; i < methodType.parameterCount(); i++) {
+                final JavaType pType = methodType.parameterType(i);
+                final LocalVariable paramLv = findPrimaryLocalVar(rawLocalVars, formalSlotIdx, codeAttr);
+                final String paramName = paramLv != null ? paramLv.name().stringValue() : "arg" + i;
+                JavaType resolvedType = pType;
+                if (paramLv != null) {
+                    final Signature sig = typeSignatures.get(paramName + "#" + formalSlotIdx);
+                    if (sig != null && !pType.hasGenericSignature()) {
+                        resolvedType = fromSignature(sig);
+                    }
                 }
+                final PinnedLocalSlot actualParam = createPinnedSlotWithAnnotations(formalSlotIdx, resolvedType, paramName,
+                        slotTypeAnnotations);
+                paramSlots.add(actualParam);
+                formalNodes.add(new LocalSlotNode(Location.NONE, actualParam, actualParam.type()));
+                Util.setAt(pinnedSlots, formalSlotIdx, actualParam);
+                formalSlotIdx += pType.slotSize();
             }
-            final PinnedLocalSlot actualParam = createPinnedSlotWithAnnotations(formalSlotIdx, resolvedType, paramName,
-                    slotTypeAnnotations);
-            paramSlots.add(actualParam);
-            formalNodes.add(new LocalSlotNode(Location.NONE, actualParam, actualParam.type()));
-            Util.setAt(pinnedSlots, formalSlotIdx, actualParam);
-            formalSlotIdx += pType.slotSize();
         }
 
         final StartNode startNode = new StartNode(Location.NONE, formalNodes);
@@ -458,7 +487,7 @@ public final class SimpleIR {
             inWorklist[0] = true;
         }
 
-        for (final ExceptionCatch ec : codeModel.exceptionHandlers()) {
+        for (final ExceptionCatch ec : exceptionHandlers) {
             final Label tryStart = ec.tryStart();
             final Label tryEnd = ec.tryEnd();
             final Label handler = ec.handler();
@@ -902,7 +931,31 @@ public final class SimpleIR {
     /// @return the code transform
     public CodeTransform transformCode(final Consumer<MethodBody> transformation) {
         Assert.checkNotNullParam("transformation", transformation);
-        return ClassFileBuilder::with;
+        return CodeTransform.ofStateful(() -> new CodeTransform() {
+            private final List<CodeElement> elements = new ArrayList<>();
+            private final List<ExceptionCatch> exceptionHandlers = new ArrayList<>();
+            private RuntimeVisibleTypeAnnotationsAttribute visAnns;
+            private RuntimeInvisibleTypeAnnotationsAttribute invisAnns;
+
+            @Override
+            public void accept(final CodeBuilder builder, final CodeElement element) {
+                elements.add(element);
+                switch (element) {
+                    case ExceptionCatch ec -> exceptionHandlers.add(ec);
+                    case RuntimeVisibleTypeAnnotationsAttribute va -> visAnns = va;
+                    case RuntimeInvisibleTypeAnnotationsAttribute ia -> invisAnns = ia;
+                    default -> {
+                    }
+                }
+            }
+
+            @Override
+            public void atEnd(final CodeBuilder builder) {
+                final MethodBody body = readElements(elements, exceptionHandlers, null, null, visAnns, invisAnns);
+                transformation.accept(body);
+                write(body, builder);
+            }
+        });
     }
 
     /// Reads a method's [CodeModel] into a [MethodBody] using the default session.
@@ -1261,7 +1314,7 @@ public final class SimpleIR {
         if (matchCount == 1) {
             return uniqueMatch;
         }
-        return getOrCreatePinnedSlot(pinnedSlots, slotIdx,
+        return getOrCreatePinnedSlot(pinnedSlots, slotIdx, kind,
                 () -> createPinnedSlotWithAnnotations(slotIdx, Util.defaultTypeFor(kind), "var" + slotIdx,
                         slotTypeAnnotations),
                 body);
@@ -2586,13 +2639,15 @@ public final class SimpleIR {
     /// @param body the method body on which to register newly created slots
     /// @return the existing or newly created pinned local slot
     private static PinnedLocalSlot getOrCreatePinnedSlot(final List<PinnedLocalSlot> pinnedSlots, final int slotIdx,
-            final Supplier<PinnedLocalSlot> supplier, final MethodBody body) {
+            final TypeKind kind, final Supplier<PinnedLocalSlot> supplier, final MethodBody body) {
         final PinnedLocalSlot existing = Util.getAt(pinnedSlots, slotIdx);
-        if (existing != null) {
+        if (existing != null && existing.typeKind().asLoadable() == kind.asLoadable()) {
             return existing;
         }
         final PinnedLocalSlot created = supplier.get();
-        Util.setAt(pinnedSlots, slotIdx, created);
+        if (existing == null) {
+            Util.setAt(pinnedSlots, slotIdx, created);
+        }
         body.registerSlot(created);
         return created;
     }

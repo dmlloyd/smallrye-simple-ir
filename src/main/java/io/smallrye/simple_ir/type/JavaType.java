@@ -81,20 +81,23 @@ public abstract sealed class JavaType {
     /// {@return a Java type corresponding to the given Java {@link Class} object}
     ///
     /// @param clazz the class object (must not be {@code null})
+    /// @throws IllegalArgumentException if {@code clazz} has no nominal class descriptor (such as a hidden class)
     public static JavaType of(final Class<?> clazz) {
         Assert.checkNotNullParam("clazz", clazz);
         if (clazz.isPrimitive()) {
             return ofPrimitive(clazz.describeConstable().orElseThrow());
         } else if (clazz.isArray()) {
             return of(clazz.getComponentType()).arrayType();
-        } else if (clazz.getEnclosingClass() != null && !Modifier.isStatic(clazz.getModifiers())) {
+        } else if (clazz.isMemberClass() && !Modifier.isStatic(clazz.getModifiers())) {
             final JavaType enclosing = of(clazz.getEnclosingClass());
             if (enclosing instanceof JavaType.ClassType ct) {
                 return ofInnerClass(ct, clazz.getSimpleName());
             }
-            return of(clazz.describeConstable().orElseThrow());
+            return of(clazz.describeConstable()
+                    .orElseThrow(() -> new IllegalArgumentException("Class has no nominal descriptor: " + clazz)));
         } else {
-            return of(clazz.describeConstable().orElseThrow());
+            return of(clazz.describeConstable()
+                    .orElseThrow(() -> new IllegalArgumentException("Class has no nominal descriptor: " + clazz)));
         }
     }
 
