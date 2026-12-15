@@ -70,8 +70,9 @@ public final class ConvertInstructionNode extends InstructionNode {
     public InstructionNode withReplacedInput(final Node oldInput, final Node newInput) {
         Assert.checkNotNullParam("oldInput", oldInput);
         Assert.checkNotNullParam("newInput", newInput);
-        if (operandNode == oldInput) {
-            return new ConvertInstructionNode(location(), opcode, fromType, toType, newInput);
+        final Node newOperand = replaceInput(operandNode, oldInput, newInput);
+        if (newOperand != operandNode) {
+            return new ConvertInstructionNode(location(), opcode, fromType, toType, newOperand);
         }
         return this;
     }

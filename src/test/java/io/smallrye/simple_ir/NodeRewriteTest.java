@@ -30,6 +30,7 @@ import io.smallrye.simple_ir.node.ConstantNode;
 import io.smallrye.simple_ir.node.ConvertInstructionNode;
 import io.smallrye.simple_ir.node.FieldInstructionNode;
 import io.smallrye.simple_ir.node.GotoInstructionNode;
+import io.smallrye.simple_ir.node.InitializedNode;
 import io.smallrye.simple_ir.node.InstructionNode;
 import io.smallrye.simple_ir.node.InvokeDynamicInstructionNode;
 import io.smallrye.simple_ir.node.InvokeInstructionNode;
@@ -96,6 +97,105 @@ public final class NodeRewriteTest {
         final BasicBlock updatedBlock = body.block(body.blocks().getFirst());
         final ReturnInstructionNode updatedRet = (ReturnInstructionNode) updatedBlock.instructions().getFirst();
         assertSame(newConst, updatedRet.returnValueNode());
+    }
+
+    /// Tests deep recursive input replacement across nested expressions, [InitializedNode],
+    /// switch/branch arguments, and cascaded block-local instruction updates.
+    @Test
+    public void testDeepAndCascadedReplaceAllUsesWith() {
+        final MethodBody body = MethodBody.create(MethodTypeDesc.of(CD_int, CD_int, CD_int), 0);
+        final LocalSlot p0 = body.parameterSlot(0);
+        final LocalSlot p1 = body.parameterSlot(1);
+        final DynamicLocalSlot tmp = body.allocateLocal(TypeKind.INT, "tmp");
+
+        final LoadInstructionNode load0 = new LoadInstructionNode(Location.NONE, Opcode.ILOAD, p0);
+        final LoadInstructionNode load1 = new LoadInstructionNode(Location.NONE, Opcode.ILOAD, p1);
+        final ConstantNode oldLeaf = ConstantNode.of(7);
+        final ConstantNode newLeaf = ConstantNode.of(99);
+
+        // Nested expression tree: return ((load0 + oldLeaf) * load1)
+        final BinaryOperatorInstructionNode innerAdd = new BinaryOperatorInstructionNode(Location.NONE, Opcode.IADD, load0,
+                oldLeaf);
+        final BinaryOperatorInstructionNode outerMul = new BinaryOperatorInstructionNode(Location.NONE, Opcode.IMUL, innerAdd,
+                load1);
+        final BlockRef bNestedRef = body.newBlockRef();
+        body.addBlockWithRef(bNestedRef, b -> b.append(new ReturnInstructionNode(Location.NONE, Opcode.IRETURN, outerMul)));
+
+        // Cascaded block instructions: x = load(p0); sum = iadd(x, load(p1)); store(tmp, sum); return sum;
+        final BlockRef bCascadeRef = body.newBlockRef();
+        body.addBlockWithRef(bCascadeRef, b -> {
+            final LoadInstructionNode x = b.load(p0);
+            final LoadInstructionNode y = b.load(p1);
+            final BinaryOperatorInstructionNode sum = b.iadd(x, y);
+            b.store(tmp, sum);
+            b.returnValue(Opcode.IRETURN, sum);
+        });
+
+        // InitializedNode wrapping NewObject + <init> inside a return/invoke expression
+        final NewObjectInstructionNode newObj1 = new NewObjectInstructionNode(Location.NONE, ClassDesc.of("java.lang.Object"));
+        final NewObjectInstructionNode newObj2 = new NewObjectInstructionNode(Location.NONE, ClassDesc.of("java.lang.Object"));
+        final InvokeInstructionNode initInvoke = new InvokeInstructionNode(Location.NONE, Opcode.INVOKESPECIAL,
+                CD_Object, "<init>", MethodTypeDesc.of(CD_void), false, newObj1, List.of());
+        final InitializedNode initNode = new InitializedNode(Location.NONE, JavaTypes.JT_OBJECT, newObj1, initInvoke);
+        final InvokeInstructionNode toStringCall = new InvokeInstructionNode(Location.NONE, Opcode.INVOKEVIRTUAL,
+                CD_Object, "toString", MethodTypeDesc.of(CD_String), false, initNode, List.of());
+        final BlockRef bInitRef = body.newBlockRef();
+        body.addBlockWithRef(bInitRef, b -> b.returnValue(Opcode.ARETURN, toStringCall));
+
+        // Switch instruction with nested expression inside case targetArgs
+        final BlockRef bSwitchRef = body.newBlockRef();
+        final BinaryOperatorInstructionNode caseExpr = new BinaryOperatorInstructionNode(Location.NONE, Opcode.IADD, oldLeaf,
+                ConstantNode.ONE);
+        body.addBlockWithRef(bSwitchRef, b -> b.append(new TableSwitchInstructionNode(
+                Location.NONE,
+                oldLeaf,
+                0,
+                0,
+                bNestedRef,
+                Map.of(StackSlot.of(0), caseExpr),
+                List.of(new SwitchCase(0, bNestedRef, Map.of(StackSlot.of(0), caseExpr))))));
+
+        body.replaceAllUsesWith(oldLeaf, newLeaf);
+        body.replaceAllUsesWith(load0, ConstantNode.ZERO);
+        body.replaceAllUsesWith(newObj1, newObj2);
+
+        // Verify nested expression rewrite
+        final ReturnInstructionNode nestedRet = (ReturnInstructionNode) body.block(bNestedRef).terminator();
+        final BinaryOperatorInstructionNode newMul = assertInstanceOf(BinaryOperatorInstructionNode.class,
+                nestedRet.returnValueNode());
+        final BinaryOperatorInstructionNode newAdd = assertInstanceOf(BinaryOperatorInstructionNode.class, newMul.leftNode());
+        assertSame(ConstantNode.ZERO, newAdd.leftNode());
+        assertSame(newLeaf, newAdd.rightNode());
+
+        // Verify cascaded rewrite in builder-constructed block
+        final BasicBlock cascadeBlock = body.block(bCascadeRef);
+        final LoadInstructionNode blockX = (LoadInstructionNode) cascadeBlock.instructions().get(0);
+        final ConstantNode c5 = ConstantNode.of(5);
+        body.replaceAllUsesWith(blockX, c5);
+        final BasicBlock updatedCascade = body.block(bCascadeRef);
+        final BinaryOperatorInstructionNode updatedSum = (BinaryOperatorInstructionNode) updatedCascade.instructions().get(2);
+        final StoreInstructionNode updatedStore = (StoreInstructionNode) updatedCascade.instructions().get(3);
+        final ReturnInstructionNode updatedCascadeRet = (ReturnInstructionNode) updatedCascade.instructions().get(4);
+        assertSame(c5, updatedSum.leftNode());
+        assertSame(updatedSum, updatedStore.valueNode());
+        assertSame(updatedSum, updatedCascadeRet.returnValueNode());
+
+        // Verify InitializedNode rewrite
+        final ReturnInstructionNode initRet = (ReturnInstructionNode) body.block(bInitRef).terminator();
+        final InvokeInstructionNode updatedToString = assertInstanceOf(InvokeInstructionNode.class, initRet.returnValueNode());
+        final InitializedNode updatedInit = assertInstanceOf(InitializedNode.class, updatedToString.receiverNode());
+        assertSame(newObj2, updatedInit.uninitializedNode());
+        assertSame(newObj2, updatedInit.initInvokeNode().receiverNode());
+
+        // Verify SwitchInstructionNode deep targetArgs rewrite
+        final TableSwitchInstructionNode updatedSwitch = (TableSwitchInstructionNode) body.block(bSwitchRef).terminator();
+        assertSame(newLeaf, updatedSwitch.keyNode());
+        final BinaryOperatorInstructionNode updatedDefArg = assertInstanceOf(BinaryOperatorInstructionNode.class,
+                updatedSwitch.defaultArgs().get(StackSlot.of(0)));
+        assertSame(newLeaf, updatedDefArg.leftNode());
+        final BinaryOperatorInstructionNode updatedCaseArg = assertInstanceOf(BinaryOperatorInstructionNode.class,
+                updatedSwitch.cases().getFirst().targetArgs().get(StackSlot.of(0)));
+        assertSame(newLeaf, updatedCaseArg.leftNode());
     }
 
     /// Tests constructor validation invariants across instruction and slot nodes.

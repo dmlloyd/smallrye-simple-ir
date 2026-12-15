@@ -32,4 +32,24 @@ public final class InitializedNode extends Node {
     public InvokeInstructionNode initInvokeNode() {
         return initInvokeNode;
     }
+
+    /// Returns a copy of this node with occurrences of {@code oldInput} replaced by {@code newInput}.
+    ///
+    /// @param oldInput the input node to replace (must not be {@code null})
+    /// @param newInput the replacement node (must not be {@code null})
+    /// @return the updated node, or {@code this} if unchanged
+    public InitializedNode withReplacedInput(final Node oldInput, final Node newInput) {
+        Assert.checkNotNullParam("oldInput", oldInput);
+        Assert.checkNotNullParam("newInput", newInput);
+        final Node newUninit = InstructionNode.replaceInput(uninitializedNode, oldInput, newInput);
+        final Node replacedInvoke = InstructionNode.replaceInput(initInvokeNode, oldInput, newInput);
+        if (!(replacedInvoke instanceof InvokeInstructionNode newInitInvoke)) {
+            throw new IllegalArgumentException(
+                    "Replacement for initInvokeNode must be an InvokeInstructionNode: " + replacedInvoke);
+        }
+        if (newUninit != uninitializedNode || newInitInvoke != initInvokeNode) {
+            return new InitializedNode(location(), type(), newUninit, newInitInvoke);
+        }
+        return this;
+    }
 }

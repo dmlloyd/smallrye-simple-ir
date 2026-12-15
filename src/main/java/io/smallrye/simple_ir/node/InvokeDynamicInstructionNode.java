@@ -4,8 +4,6 @@ import java.lang.classfile.Opcode;
 import java.lang.constant.ConstantDesc;
 import java.lang.constant.DirectMethodHandleDesc;
 import java.lang.constant.MethodTypeDesc;
-import java.util.ArrayList;
-import java.util.Collections;
 import java.util.List;
 
 import io.smallrye.common.constraint.Assert;
@@ -96,14 +94,5 @@ public final class InvokeDynamicInstructionNode extends InstructionNode {
     @Override
     public Opcode opcode() {
         return Opcode.INVOKEDYNAMIC;
-    }
-
-    private static List<Node> replaceInList(final List<Node> list, final Node oldNode, final Node newNode) {
-        if (!list.contains(oldNode)) {
-            return list;
-        }
-        final List<Node> updated = new ArrayList<>(list);
-        Collections.replaceAll(updated, oldNode, newNode);
-        return List.copyOf(updated);
     }
 }

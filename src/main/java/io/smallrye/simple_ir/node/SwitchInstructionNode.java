@@ -1,7 +1,6 @@
 package io.smallrye.simple_ir.node;
 
 import java.util.ArrayList;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -54,26 +53,6 @@ public abstract sealed class SwitchInstructionNode extends InstructionNode
     /// {@return the immutable list of case branches}
     public List<SwitchCase> cases() {
         return cases;
-    }
-
-    /// Replaces occurrences of {@code oldNode} with {@code newNode} in an argument map.
-    ///
-    /// @param map the argument map
-    /// @param oldNode the node to replace
-    /// @param newNode the replacement node
-    /// @return the updated argument map, or the original map if unchanged
-    protected static Map<StackSlot, Node> replaceInMap(final Map<StackSlot, Node> map, final Node oldNode,
-            final Node newNode) {
-        if (!map.containsValue(oldNode)) {
-            return map;
-        }
-        final Map<StackSlot, Node> result = new LinkedHashMap<>(map);
-        for (final Map.Entry<StackSlot, Node> entry : result.entrySet()) {
-            if (entry.getValue() == oldNode) {
-                entry.setValue(newNode);
-            }
-        }
-        return Map.copyOf(result);
     }
 
     /// Replaces occurrences of {@code oldNode} with {@code newNode} in a list of switch cases.

@@ -39,8 +39,8 @@ public final class ArrayLoadInstructionNode extends InstructionNode {
     public InstructionNode withReplacedInput(final Node oldInput, final Node newInput) {
         Assert.checkNotNullParam("oldInput", oldInput);
         Assert.checkNotNullParam("newInput", newInput);
-        final Node newArr = arrayNode == oldInput ? newInput : arrayNode;
-        final Node newIdx = indexNode == oldInput ? newInput : indexNode;
+        final Node newArr = replaceInput(arrayNode, oldInput, newInput);
+        final Node newIdx = replaceInput(indexNode, oldInput, newInput);
         if (newArr != arrayNode || newIdx != indexNode) {
             return new ArrayLoadInstructionNode(location(), opcode, newArr, newIdx);
         }

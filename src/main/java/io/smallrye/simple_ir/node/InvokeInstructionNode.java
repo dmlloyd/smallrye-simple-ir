@@ -3,8 +3,6 @@ package io.smallrye.simple_ir.node;
 import java.lang.classfile.Opcode;
 import java.lang.constant.ClassDesc;
 import java.lang.constant.MethodTypeDesc;
-import java.util.ArrayList;
-import java.util.Collections;
 import java.util.List;
 
 import io.smallrye.common.constraint.Assert;
@@ -122,20 +120,11 @@ public final class InvokeInstructionNode extends InstructionNode {
     public InstructionNode withReplacedInput(final Node oldInput, final Node newInput) {
         Assert.checkNotNullParam("oldInput", oldInput);
         Assert.checkNotNullParam("newInput", newInput);
-        final Node newRec = receiverNode == oldInput ? newInput : receiverNode;
+        final Node newRec = replaceInput(receiverNode, oldInput, newInput);
         final List<Node> newArgs = replaceInList(arguments, oldInput, newInput);
         if (newRec != receiverNode || newArgs != arguments) {
             return new InvokeInstructionNode(location(), opcode, owner, name, methodType, isInterface, newRec, newArgs);
         }
         return this;
-    }
-
-    private static List<Node> replaceInList(final List<Node> list, final Node oldNode, final Node newNode) {
-        if (!list.contains(oldNode)) {
-            return list;
-        }
-        final List<Node> updated = new ArrayList<>(list);
-        Collections.replaceAll(updated, oldNode, newNode);
-        return List.copyOf(updated);
     }
 }

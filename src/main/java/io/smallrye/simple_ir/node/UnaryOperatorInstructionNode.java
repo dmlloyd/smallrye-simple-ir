@@ -31,8 +31,9 @@ public final class UnaryOperatorInstructionNode extends InstructionNode {
     public InstructionNode withReplacedInput(final Node oldInput, final Node newInput) {
         Assert.checkNotNullParam("oldInput", oldInput);
         Assert.checkNotNullParam("newInput", newInput);
-        if (operandNode == oldInput) {
-            return new UnaryOperatorInstructionNode(location(), opcode, newInput);
+        final Node newOperand = replaceInput(operandNode, oldInput, newInput);
+        if (newOperand != operandNode) {
+            return new UnaryOperatorInstructionNode(location(), opcode, newOperand);
         }
         return this;
     }

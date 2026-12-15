@@ -53,9 +53,9 @@ public final class ArrayStoreInstructionNode extends InstructionNode {
     public InstructionNode withReplacedInput(final Node oldInput, final Node newInput) {
         Assert.checkNotNullParam("oldInput", oldInput);
         Assert.checkNotNullParam("newInput", newInput);
-        final Node newArr = arrayNode == oldInput ? newInput : arrayNode;
-        final Node newIdx = indexNode == oldInput ? newInput : indexNode;
-        final Node newVal = valueNode == oldInput ? newInput : valueNode;
+        final Node newArr = replaceInput(arrayNode, oldInput, newInput);
+        final Node newIdx = replaceInput(indexNode, oldInput, newInput);
+        final Node newVal = replaceInput(valueNode, oldInput, newInput);
         if (newArr != arrayNode || newIdx != indexNode || newVal != valueNode) {
             return new ArrayStoreInstructionNode(location(), opcode, newArr, newIdx, newVal);
         }

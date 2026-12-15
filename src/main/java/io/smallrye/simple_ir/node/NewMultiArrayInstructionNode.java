@@ -2,8 +2,6 @@ package io.smallrye.simple_ir.node;
 
 import java.lang.classfile.Opcode;
 import java.lang.constant.ClassDesc;
-import java.util.ArrayList;
-import java.util.Collections;
 import java.util.List;
 
 import io.smallrye.common.constraint.Assert;
@@ -75,14 +73,5 @@ public final class NewMultiArrayInstructionNode extends InstructionNode {
     @Override
     public Opcode opcode() {
         return Opcode.MULTIANEWARRAY;
-    }
-
-    private static List<Node> replaceInList(final List<Node> list, final Node oldNode, final Node newNode) {
-        if (!list.contains(oldNode)) {
-            return list;
-        }
-        final List<Node> updated = new ArrayList<>(list);
-        Collections.replaceAll(updated, oldNode, newNode);
-        return List.copyOf(updated);
     }
 }

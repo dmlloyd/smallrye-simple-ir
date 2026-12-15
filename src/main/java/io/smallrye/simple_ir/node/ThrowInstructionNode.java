@@ -28,8 +28,9 @@ public final class ThrowInstructionNode extends InstructionNode {
     public InstructionNode withReplacedInput(final Node oldInput, final Node newInput) {
         Assert.checkNotNullParam("oldInput", oldInput);
         Assert.checkNotNullParam("newInput", newInput);
-        if (exceptionNode == oldInput) {
-            return new ThrowInstructionNode(location(), newInput);
+        final Node newEx = replaceInput(exceptionNode, oldInput, newInput);
+        if (newEx != exceptionNode) {
+            return new ThrowInstructionNode(location(), newEx);
         }
         return this;
     }

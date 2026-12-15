@@ -34,8 +34,9 @@ public final class MonitorInstructionNode extends InstructionNode {
     public InstructionNode withReplacedInput(final Node oldInput, final Node newInput) {
         Assert.checkNotNullParam("oldInput", oldInput);
         Assert.checkNotNullParam("newInput", newInput);
-        if (objectNode == oldInput) {
-            return new MonitorInstructionNode(location(), opcode, newInput);
+        final Node newObj = replaceInput(objectNode, oldInput, newInput);
+        if (newObj != objectNode) {
+            return new MonitorInstructionNode(location(), opcode, newObj);
         }
         return this;
     }

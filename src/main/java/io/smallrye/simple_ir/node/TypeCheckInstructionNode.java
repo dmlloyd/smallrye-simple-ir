@@ -76,8 +76,9 @@ public final class TypeCheckInstructionNode extends InstructionNode {
     public InstructionNode withReplacedInput(final Node oldInput, final Node newInput) {
         Assert.checkNotNullParam("oldInput", oldInput);
         Assert.checkNotNullParam("newInput", newInput);
-        if (targetNode == oldInput) {
-            return new TypeCheckInstructionNode(location(), opcode, targetType, newInput);
+        final Node newTarget = replaceInput(targetNode, oldInput, newInput);
+        if (newTarget != targetNode) {
+            return new TypeCheckInstructionNode(location(), opcode, targetType, newTarget);
         }
         return this;
     }

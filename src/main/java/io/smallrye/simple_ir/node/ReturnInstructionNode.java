@@ -51,8 +51,9 @@ public final class ReturnInstructionNode extends InstructionNode {
     public InstructionNode withReplacedInput(final Node oldInput, final Node newInput) {
         Assert.checkNotNullParam("oldInput", oldInput);
         Assert.checkNotNullParam("newInput", newInput);
-        if (returnValueNode == oldInput) {
-            return new ReturnInstructionNode(location(), opcode, newInput);
+        final Node newRet = replaceInput(returnValueNode, oldInput, newInput);
+        if (newRet != returnValueNode) {
+            return new ReturnInstructionNode(location(), opcode, newRet);
         }
         return this;
     }

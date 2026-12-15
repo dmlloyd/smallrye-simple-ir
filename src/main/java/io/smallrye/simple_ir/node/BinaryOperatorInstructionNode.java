@@ -40,8 +40,8 @@ public final class BinaryOperatorInstructionNode extends InstructionNode {
     public InstructionNode withReplacedInput(final Node oldInput, final Node newInput) {
         Assert.checkNotNullParam("oldInput", oldInput);
         Assert.checkNotNullParam("newInput", newInput);
-        final Node newLeft = leftNode == oldInput ? newInput : leftNode;
-        final Node newRight = rightNode == oldInput ? newInput : rightNode;
+        final Node newLeft = replaceInput(leftNode, oldInput, newInput);
+        final Node newRight = replaceInput(rightNode, oldInput, newInput);
         if (newLeft != leftNode || newRight != rightNode) {
             return new BinaryOperatorInstructionNode(location(), opcode, newLeft, newRight);
         }

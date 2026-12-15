@@ -1,7 +1,6 @@
 package io.smallrye.simple_ir.node;
 
 import java.lang.classfile.Opcode;
-import java.util.LinkedHashMap;
 import java.util.Map;
 
 import io.smallrye.common.constraint.Assert;
@@ -65,18 +64,5 @@ public final class GotoInstructionNode extends InstructionNode {
     @Override
     public Opcode opcode() {
         return opcode;
-    }
-
-    private static Map<StackSlot, Node> replaceInMap(final Map<StackSlot, Node> map, final Node oldNode, final Node newNode) {
-        if (!map.containsValue(oldNode)) {
-            return map;
-        }
-        final Map<StackSlot, Node> result = new LinkedHashMap<>(map);
-        for (final Map.Entry<StackSlot, Node> entry : result.entrySet()) {
-            if (entry.getValue() == oldNode) {
-                entry.setValue(newNode);
-            }
-        }
-        return Map.copyOf(result);
     }
 }

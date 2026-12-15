@@ -37,7 +37,7 @@ public final class LookupSwitchInstructionNode extends SwitchInstructionNode {
     public InstructionNode withReplacedInput(final Node oldInput, final Node newInput) {
         Assert.checkNotNullParam("oldInput", oldInput);
         Assert.checkNotNullParam("newInput", newInput);
-        final Node newKey = keyNode() == oldInput ? newInput : keyNode();
+        final Node newKey = replaceInput(keyNode(), oldInput, newInput);
         final Map<StackSlot, Node> newDefArgs = replaceInMap(defaultArgs(), oldInput, newInput);
         final List<SwitchCase> newCases = replaceInCases(cases(), oldInput, newInput);
         if (newKey != keyNode() || newDefArgs != defaultArgs() || newCases != cases()) {

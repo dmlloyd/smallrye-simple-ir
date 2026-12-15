@@ -120,8 +120,8 @@ public final class FieldInstructionNode extends InstructionNode {
     public InstructionNode withReplacedInput(final Node oldInput, final Node newInput) {
         Assert.checkNotNullParam("oldInput", oldInput);
         Assert.checkNotNullParam("newInput", newInput);
-        final Node newRec = receiverNode == oldInput ? newInput : receiverNode;
-        final Node newVal = valueNode == oldInput ? newInput : valueNode;
+        final Node newRec = replaceInput(receiverNode, oldInput, newInput);
+        final Node newVal = replaceInput(valueNode, oldInput, newInput);
         if (newRec != receiverNode || newVal != valueNode) {
             return new FieldInstructionNode(location(), opcode, owner, name, fieldType, newRec, newVal);
         }

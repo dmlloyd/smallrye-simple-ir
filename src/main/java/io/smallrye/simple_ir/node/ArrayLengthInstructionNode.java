@@ -28,8 +28,9 @@ public final class ArrayLengthInstructionNode extends InstructionNode {
     public InstructionNode withReplacedInput(final Node oldInput, final Node newInput) {
         Assert.checkNotNullParam("oldInput", oldInput);
         Assert.checkNotNullParam("newInput", newInput);
-        if (arrayNode == oldInput) {
-            return new ArrayLengthInstructionNode(location(), newInput);
+        final Node newArr = replaceInput(arrayNode, oldInput, newInput);
+        if (newArr != arrayNode) {
+            return new ArrayLengthInstructionNode(location(), newArr);
         }
         return this;
     }

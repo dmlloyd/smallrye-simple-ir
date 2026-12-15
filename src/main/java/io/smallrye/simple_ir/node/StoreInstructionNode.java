@@ -44,8 +44,9 @@ public final class StoreInstructionNode extends InstructionNode {
     public InstructionNode withReplacedInput(final Node oldInput, final Node newInput) {
         Assert.checkNotNullParam("oldInput", oldInput);
         Assert.checkNotNullParam("newInput", newInput);
-        if (valueNode == oldInput) {
-            return new StoreInstructionNode(location(), opcode, slot, newInput);
+        final Node newVal = replaceInput(valueNode, oldInput, newInput);
+        if (newVal != valueNode) {
+            return new StoreInstructionNode(location(), opcode, slot, newVal);
         }
         return this;
     }

@@ -148,6 +148,12 @@ public final class BasicBlock {
     }
 
     /// A mutable builder used to construct [BasicBlock] instances.
+    ///
+    /// Fluent instruction helper methods (such as {@code iconst}, {@code load}, {@code iadd}, {@code store})
+    /// append each created [InstructionNode] to the block's instruction list in evaluation order,
+    /// preserving local read/write, side-effect, and exception ordering.
+    ///
+    /// {@code Builder} instances are not thread-safe.
     public static final class Builder {
         final BlockRef ref;
         final Set<LocalSlot> activeLocalSlots = new LinkedHashSet<>();
@@ -354,7 +360,8 @@ public final class BasicBlock {
             return this;
         }
 
-        /// Replaces occurrences of an input node across all instructions in this builder.
+        /// Replaces occurrences of an input node across all instructions in this builder,
+        /// recursively rewriting nested expression trees and cascading rewritten block-local definitions.
         ///
         /// @param oldInput the old input node to replace (must not be {@code null})
         /// @param newInput the new input node (must not be {@code null})
@@ -365,11 +372,19 @@ public final class BasicBlock {
             if (oldInput == newInput) {
                 return this;
             }
+            final List<Map.Entry<Node, Node>> cascaded = new ArrayList<>();
             for (int i = 0; i < instructions.size(); i++) {
                 final InstructionNode orig = instructions.get(i);
-                final InstructionNode replaced = orig.withReplacedInput(oldInput, newInput);
-                if (orig != replaced) {
-                    instructions.set(i, replaced);
+                InstructionNode current = orig;
+                // Apply prior cascaded rewrites from newest to oldest so shared DAG edges preserve identity
+                for (int c = cascaded.size() - 1; c >= 0; c--) {
+                    final Map.Entry<Node, Node> entry = cascaded.get(c);
+                    current = current.withReplacedInput(entry.getKey(), entry.getValue());
+                }
+                current = current.withReplacedInput(oldInput, newInput);
+                if (orig != current) {
+                    instructions.set(i, current);
+                    cascaded.add(Map.entry(orig, current));
                 }
             }
             return this;
