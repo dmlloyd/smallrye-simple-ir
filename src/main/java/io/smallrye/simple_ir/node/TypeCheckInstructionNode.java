@@ -22,9 +22,17 @@ public final class TypeCheckInstructionNode extends InstructionNode {
     /// @param targetNode the object node being checked or cast (must not be {@code null})
     public TypeCheckInstructionNode(final Location location, final Opcode opcode,
             final JavaType targetType, final Node targetNode) {
-        super(location, opcode == Opcode.INSTANCEOF ? JavaTypes.JT_INT : targetType);
-        this.opcode = Assert.checkNotNullParam("opcode", opcode);
-        this.targetType = Assert.checkNotNullParam("targetType", targetType);
+        super(location, Assert.checkNotNullParam("opcode", opcode) == Opcode.INSTANCEOF ? JavaTypes.JT_INT : targetType);
+        if (opcode != Opcode.INSTANCEOF && opcode != Opcode.CHECKCAST) {
+            throw new IllegalArgumentException("Unsupported type check opcode: " + opcode);
+        }
+        Assert.checkNotNullParam("targetType", targetType);
+        if (!targetType.isReference() || targetType.isNull() || targetType.isUninitialized()
+                || targetType.isUninitializedThis()) {
+            throw new IllegalArgumentException("Type check target must be a reference class/array type: " + targetType);
+        }
+        this.opcode = opcode;
+        this.targetType = targetType;
         this.targetNode = Assert.checkNotNullParam("targetNode", targetNode);
     }
 

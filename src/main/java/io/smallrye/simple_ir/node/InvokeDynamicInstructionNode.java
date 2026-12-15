@@ -31,12 +31,16 @@ public final class InvokeDynamicInstructionNode extends InstructionNode {
     public InvokeDynamicInstructionNode(final Location location, final String name,
             final JavaMethodType methodType, final DirectMethodHandleDesc bootstrapMethod,
             final List<ConstantDesc> bootstrapArgs, final List<Node> arguments) {
-        super(location, methodType.returnType());
+        super(location, Assert.checkNotNullParam("methodType", methodType).returnType());
         this.name = Assert.checkNotNullParam("name", name);
-        this.methodType = Assert.checkNotNullParam("methodType", methodType);
+        this.methodType = methodType;
         this.bootstrapMethod = Assert.checkNotNullParam("bootstrapMethod", bootstrapMethod);
         this.bootstrapArgs = List.copyOf(Assert.checkNotNullParam("bootstrapArgs", bootstrapArgs));
         this.arguments = List.copyOf(Assert.checkNotNullParam("arguments", arguments));
+        if (this.arguments.size() != methodType.parameterCount()) {
+            throw new IllegalArgumentException(
+                    "Expected " + methodType.parameterCount() + " arguments, got " + this.arguments.size());
+        }
     }
 
     /// Constructs an invokedynamic instruction node with a [MethodTypeDesc].

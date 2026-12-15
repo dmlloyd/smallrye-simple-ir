@@ -23,11 +23,13 @@ public final class NewArrayInstructionNode extends InstructionNode {
     /// @param lengthNode the array length node (must not be {@code null})
     public NewArrayInstructionNode(final Location location, final JavaType arrayType, final Node lengthNode) {
         super(location, arrayType);
-        this.arrayType = Assert.checkNotNullParam("arrayType", arrayType);
+        Assert.checkNotNullParam("arrayType", arrayType);
+        if (!(arrayType instanceof JavaType.Array arr)) {
+            throw new IllegalArgumentException("arrayType must be a JavaType.Array: " + arrayType);
+        }
+        this.arrayType = arr;
         this.lengthNode = Assert.checkNotNullParam("lengthNode", lengthNode);
-        this.opcode = arrayType instanceof JavaType.Array arr && arr.componentType().isPrimitive()
-                ? Opcode.NEWARRAY
-                : Opcode.ANEWARRAY;
+        this.opcode = arr.componentType().isPrimitive() ? Opcode.NEWARRAY : Opcode.ANEWARRAY;
     }
 
     /// Constructs a primitive array creation node ({@code newarray}).
@@ -36,7 +38,15 @@ public final class NewArrayInstructionNode extends InstructionNode {
     /// @param primitiveType the primitive element type kind (must not be {@code null})
     /// @param lengthNode the array length node (must not be {@code null})
     public NewArrayInstructionNode(final Location location, final TypeKind primitiveType, final Node lengthNode) {
-        this(location, Util.defaultTypeFor(primitiveType).arrayType(), lengthNode);
+        this(location, requirePrimitiveElementType(primitiveType).arrayType(), lengthNode);
+    }
+
+    private static JavaType requirePrimitiveElementType(final TypeKind primitiveType) {
+        Assert.checkNotNullParam("primitiveType", primitiveType);
+        if (primitiveType == TypeKind.VOID || primitiveType == TypeKind.REFERENCE) {
+            throw new IllegalArgumentException("Expected a primitive array element TypeKind, got: " + primitiveType);
+        }
+        return Util.defaultTypeFor(primitiveType);
     }
 
     /// Constructs a reference array creation node ({@code anewarray}).

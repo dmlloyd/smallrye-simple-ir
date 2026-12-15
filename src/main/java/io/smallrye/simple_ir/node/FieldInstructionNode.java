@@ -29,8 +29,31 @@ public final class FieldInstructionNode extends InstructionNode {
     public FieldInstructionNode(final Location location, final Opcode opcode,
             final ClassDesc owner, final String name, final JavaType fieldType, final Node receiverNode,
             final Node valueNode) {
-        super(location, isGet(opcode) ? fieldType : JavaTypes.JT_VOID);
-        this.opcode = Assert.checkNotNullParam("opcode", opcode);
+        super(location, isGet(Assert.checkNotNullParam("opcode", opcode)) ? fieldType : JavaTypes.JT_VOID);
+        switch (opcode) {
+            case GETSTATIC -> {
+                if (receiverNode != null || valueNode != null) {
+                    throw new IllegalArgumentException("GETSTATIC requires null receiverNode and valueNode");
+                }
+            }
+            case PUTSTATIC -> {
+                if (receiverNode != null || valueNode == null) {
+                    throw new IllegalArgumentException("PUTSTATIC requires null receiverNode and non-null valueNode");
+                }
+            }
+            case GETFIELD -> {
+                if (receiverNode == null || valueNode != null) {
+                    throw new IllegalArgumentException("GETFIELD requires non-null receiverNode and null valueNode");
+                }
+            }
+            case PUTFIELD -> {
+                if (receiverNode == null || valueNode == null) {
+                    throw new IllegalArgumentException("PUTFIELD requires non-null receiverNode and non-null valueNode");
+                }
+            }
+            default -> throw new IllegalArgumentException("Unsupported field opcode: " + opcode);
+        }
+        this.opcode = opcode;
         this.owner = Assert.checkNotNullParam("owner", owner);
         this.name = Assert.checkNotNullParam("name", name);
         this.fieldType = Assert.checkNotNullParam("fieldType", fieldType);

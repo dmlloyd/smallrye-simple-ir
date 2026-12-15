@@ -1,8 +1,10 @@
 package io.smallrye.simple_ir.node;
 
 import java.lang.classfile.Opcode;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import io.smallrye.common.constraint.Assert;
 import io.smallrye.simple_ir.BlockRef;
@@ -27,6 +29,20 @@ public final class TableSwitchInstructionNode extends SwitchInstructionNode {
             final int lowValue, final int highValue, final BlockRef defaultBlock, final Map<StackSlot, Node> defaultArgs,
             final List<SwitchCase> cases) {
         super(location, keyNode, defaultBlock, defaultArgs, cases);
+        if (lowValue > highValue) {
+            throw new IllegalArgumentException("lowValue (" + lowValue + ") cannot exceed highValue (" + highValue + ")");
+        }
+        final Set<Integer> seen = new HashSet<>(cases().size());
+        for (final SwitchCase sc : cases()) {
+            final int val = sc.caseValue();
+            if (val < lowValue || val > highValue) {
+                throw new IllegalArgumentException(
+                        "Switch case value " + val + " out of range [" + lowValue + ", " + highValue + "]");
+            }
+            if (!seen.add(Integer.valueOf(val))) {
+                throw new IllegalArgumentException("Duplicate switch case value: " + val);
+            }
+        }
         this.lowValue = lowValue;
         this.highValue = highValue;
     }

@@ -180,6 +180,6 @@ public final class ControlFlowGraphTest {
             assertEquals(Opcode.LDC2_W, dNegZero.opcode());
             b.returnVoid();
         });
-        assertEquals(2, negZeroBlock.instructions().size());
+        assertEquals(3, negZeroBlock.instructions().size());
     }
 }

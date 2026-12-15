@@ -34,14 +34,31 @@ public final class InvokeInstructionNode extends InstructionNode {
     public InvokeInstructionNode(final Location location, final Opcode opcode,
             final ClassDesc owner, final String name, final JavaMethodType methodType, final boolean isInterface,
             final Node receiverNode, final List<Node> arguments) {
-        super(location, methodType.returnType());
+        super(location, Assert.checkNotNullParam("methodType", methodType).returnType());
         this.opcode = Assert.checkNotNullParam("opcode", opcode);
+        switch (opcode) {
+            case INVOKESTATIC -> {
+                if (receiverNode != null) {
+                    throw new IllegalArgumentException("INVOKESTATIC must have null receiverNode");
+                }
+            }
+            case INVOKEVIRTUAL, INVOKESPECIAL, INVOKEINTERFACE -> {
+                if (receiverNode == null) {
+                    throw new IllegalArgumentException(opcode + " requires non-null receiverNode");
+                }
+            }
+            default -> throw new IllegalArgumentException("Unsupported invoke opcode: " + opcode);
+        }
         this.owner = Assert.checkNotNullParam("owner", owner);
         this.name = Assert.checkNotNullParam("name", name);
-        this.methodType = Assert.checkNotNullParam("methodType", methodType);
+        this.methodType = methodType;
         this.isInterface = isInterface;
         this.receiverNode = receiverNode;
         this.arguments = List.copyOf(Assert.checkNotNullParam("arguments", arguments));
+        if (this.arguments.size() != methodType.parameterCount()) {
+            throw new IllegalArgumentException(
+                    "Expected " + methodType.parameterCount() + " arguments, got " + this.arguments.size());
+        }
     }
 
     /// Constructs an invoke instruction node with a [MethodTypeDesc].

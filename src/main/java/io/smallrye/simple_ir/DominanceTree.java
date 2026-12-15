@@ -42,13 +42,13 @@ public final class DominanceTree {
     public boolean dominates(final BasicBlock a, final BasicBlock b) {
         Assert.checkNotNullParam("a", a);
         Assert.checkNotNullParam("b", b);
-        if (a == b) {
-            return true;
-        }
         final Integer aIdxObj = rpoNumbers.get(a);
         final Integer bIdxObj = rpoNumbers.get(b);
         if (aIdxObj == null || bIdxObj == null) {
             return false;
+        }
+        if (a == b) {
+            return true;
         }
         final int aIdx = aIdxObj.intValue();
         int bIdx = bIdxObj.intValue();

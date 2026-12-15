@@ -30,6 +30,7 @@ import io.smallrye.simple_ir.node.Node;
 import io.smallrye.simple_ir.node.ReturnInstructionNode;
 import io.smallrye.simple_ir.node.StackSlotNode;
 import io.smallrye.simple_ir.node.StoreInstructionNode;
+import io.smallrye.simple_ir.node.SwitchInstructionNode;
 import io.smallrye.simple_ir.node.ThrowInstructionNode;
 import io.smallrye.simple_ir.node.TypeCheckInstructionNode;
 import io.smallrye.simple_ir.type.JavaType;
@@ -253,6 +254,10 @@ public final class BasicBlock {
         /// @param handlerBlock the target handler block reference (must not be {@code null})
         /// @return this builder
         public Builder onException(final ClassDesc catchType, final BlockRef handlerBlock) {
+            Assert.checkNotNullParam("handlerBlock", handlerBlock);
+            if (handlerBlock.body() != ref.body()) {
+                throw new IllegalArgumentException("Handler block reference belongs to a different MethodBody");
+            }
             exceptionHandlers.add(new ExceptionHandlerEntry(catchType, handlerBlock));
             return this;
         }
@@ -281,8 +286,13 @@ public final class BasicBlock {
         ///
         /// @param instruction the instruction to append (must not be {@code null})
         /// @return this builder
+        /// @throws IllegalStateException if this block already ends with a terminator instruction
         public Builder append(final InstructionNode instruction) {
-            instructions.add(Assert.checkNotNullParam("instruction", instruction));
+            Assert.checkNotNullParam("instruction", instruction);
+            if (!instructions.isEmpty() && isTerminator(instructions.getLast())) {
+                throw new IllegalStateException("Cannot append instruction after terminator: " + instructions.getLast());
+            }
+            instructions.add(instruction);
             return this;
         }
 
@@ -291,8 +301,20 @@ public final class BasicBlock {
         /// @param index the index at which to insert
         /// @param instruction the instruction to insert (must not be {@code null})
         /// @return this builder
+        /// @throws IllegalArgumentException if a terminator instruction is inserted before the end of the block
+        /// @throws IllegalStateException if an instruction is inserted after an existing terminator instruction
         public Builder insert(final int index, final InstructionNode instruction) {
-            instructions.add(index, Assert.checkNotNullParam("instruction", instruction));
+            Assert.checkNotNullParam("instruction", instruction);
+            if (index < 0 || index > instructions.size()) {
+                throw new IndexOutOfBoundsException("Index " + index + " out of bounds for length " + instructions.size());
+            }
+            if (isTerminator(instruction) && index < instructions.size()) {
+                throw new IllegalArgumentException("Terminator instruction can only be placed at the end of a basic block");
+            }
+            if (index == instructions.size() && !instructions.isEmpty() && isTerminator(instructions.getLast())) {
+                throw new IllegalStateException("Cannot insert instruction after terminator: " + instructions.getLast());
+            }
+            instructions.add(index, instruction);
             return this;
         }
 
@@ -301,8 +323,16 @@ public final class BasicBlock {
         /// @param index the index
         /// @param instruction the new instruction (must not be {@code null})
         /// @return this builder
+        /// @throws IllegalArgumentException if a terminator instruction is placed at any index other than the last
         public Builder replace(final int index, final InstructionNode instruction) {
-            instructions.set(index, Assert.checkNotNullParam("instruction", instruction));
+            Assert.checkNotNullParam("instruction", instruction);
+            if (index < 0 || index >= instructions.size()) {
+                throw new IndexOutOfBoundsException("Index " + index + " out of bounds for length " + instructions.size());
+            }
+            if (isTerminator(instruction) && index != instructions.size() - 1) {
+                throw new IllegalArgumentException("Terminator instruction can only be placed at the end of a basic block");
+            }
+            instructions.set(index, instruction);
             return this;
         }
 
@@ -371,8 +401,7 @@ public final class BasicBlock {
                 }
             };
             final ConstantInstructionNode node = new ConstantInstructionNode(Location.NONE, op, Integer.valueOf(value));
-            instructions.add(node);
-            return node;
+            return appendInstruction(node);
         }
 
         /// Appends a boolean constant load instruction.
@@ -390,8 +419,7 @@ public final class BasicBlock {
         public ConstantInstructionNode lconst(final long value) {
             final Opcode op = (value == 0L) ? Opcode.LCONST_0 : (value == 1L) ? Opcode.LCONST_1 : Opcode.LDC2_W;
             final ConstantInstructionNode node = new ConstantInstructionNode(Location.NONE, op, Long.valueOf(value));
-            instructions.add(node);
-            return node;
+            return appendInstruction(node);
         }
 
         /// Appends a float constant load instruction.
@@ -399,11 +427,11 @@ public final class BasicBlock {
         /// @param value the float value
         /// @return the constant instruction node
         public ConstantInstructionNode fconst(final float value) {
-            final Opcode op = (value == 0.0f) ? Opcode.FCONST_0
+            final int bits = Float.floatToRawIntBits(value);
+            final Opcode op = (bits == 0) ? Opcode.FCONST_0
                     : (value == 1.0f) ? Opcode.FCONST_1 : (value == 2.0f) ? Opcode.FCONST_2 : Opcode.LDC;
             final ConstantInstructionNode node = new ConstantInstructionNode(Location.NONE, op, Float.valueOf(value));
-            instructions.add(node);
-            return node;
+            return appendInstruction(node);
         }
 
         /// Appends a double constant load instruction.
@@ -411,10 +439,10 @@ public final class BasicBlock {
         /// @param value the double value
         /// @return the constant instruction node
         public ConstantInstructionNode dconst(final double value) {
-            final Opcode op = (value == 0.0d) ? Opcode.DCONST_0 : (value == 1.0d) ? Opcode.DCONST_1 : Opcode.LDC2_W;
+            final long bits = Double.doubleToRawLongBits(value);
+            final Opcode op = (bits == 0L) ? Opcode.DCONST_0 : (value == 1.0d) ? Opcode.DCONST_1 : Opcode.LDC2_W;
             final ConstantInstructionNode node = new ConstantInstructionNode(Location.NONE, op, Double.valueOf(value));
-            instructions.add(node);
-            return node;
+            return appendInstruction(node);
         }
 
         /// Appends a String constant load instruction ({@code ldc}).
@@ -423,8 +451,7 @@ public final class BasicBlock {
         /// @return the constant instruction node
         public ConstantInstructionNode sconst(final String value) {
             final ConstantInstructionNode node = new ConstantInstructionNode(Location.NONE, Opcode.LDC, value);
-            instructions.add(node);
-            return node;
+            return appendInstruction(node);
         }
 
         /// Appends an {@code aconst_null} instruction.
@@ -432,8 +459,7 @@ public final class BasicBlock {
         /// @return the constant instruction node
         public ConstantInstructionNode aconst_null() {
             final ConstantInstructionNode node = new ConstantInstructionNode(Location.NONE, Opcode.ACONST_NULL, null);
-            instructions.add(node);
-            return node;
+            return appendInstruction(node);
         }
 
         /// Appends a local variable load instruction.
@@ -452,8 +478,7 @@ public final class BasicBlock {
                 default -> throw new IllegalArgumentException("Unsupported type kind for load: " + slot.typeKind());
             };
             final LoadInstructionNode node = new LoadInstructionNode(Location.NONE, op, slot);
-            instructions.add(node);
-            return node;
+            return appendInstruction(node);
         }
 
         /// Appends a local variable store instruction.
@@ -474,8 +499,7 @@ public final class BasicBlock {
                 default -> throw new IllegalArgumentException("Unsupported type kind for store: " + slot.typeKind());
             };
             final StoreInstructionNode node = new StoreInstructionNode(Location.NONE, op, slot, value);
-            instructions.add(node);
-            return node;
+            return appendInstruction(node);
         }
 
         /// Appends a local variable increment instruction ({@code iinc}).
@@ -487,8 +511,7 @@ public final class BasicBlock {
             Assert.checkNotNullParam("slot", slot);
             activeLocalSlots.add(slot);
             final IncrementInstructionNode node = new IncrementInstructionNode(Location.NONE, slot, increment);
-            instructions.add(node);
-            return node;
+            return appendInstruction(node);
         }
 
         /// Appends an integer addition ({@code iadd}).
@@ -498,8 +521,7 @@ public final class BasicBlock {
         /// @return the operator node
         public BinaryOperatorInstructionNode iadd(final Node a, final Node b) {
             final BinaryOperatorInstructionNode node = new BinaryOperatorInstructionNode(Location.NONE, Opcode.IADD, a, b);
-            instructions.add(node);
-            return node;
+            return appendInstruction(node);
         }
 
         /// Appends an integer subtraction ({@code isub}).
@@ -509,8 +531,7 @@ public final class BasicBlock {
         /// @return the operator node
         public BinaryOperatorInstructionNode isub(final Node a, final Node b) {
             final BinaryOperatorInstructionNode node = new BinaryOperatorInstructionNode(Location.NONE, Opcode.ISUB, a, b);
-            instructions.add(node);
-            return node;
+            return appendInstruction(node);
         }
 
         /// Appends an integer multiplication ({@code imul}).
@@ -520,8 +541,7 @@ public final class BasicBlock {
         /// @return the operator node
         public BinaryOperatorInstructionNode imul(final Node a, final Node b) {
             final BinaryOperatorInstructionNode node = new BinaryOperatorInstructionNode(Location.NONE, Opcode.IMUL, a, b);
-            instructions.add(node);
-            return node;
+            return appendInstruction(node);
         }
 
         /// Appends an integer division ({@code idiv}).
@@ -531,8 +551,7 @@ public final class BasicBlock {
         /// @return the operator node
         public BinaryOperatorInstructionNode idiv(final Node a, final Node b) {
             final BinaryOperatorInstructionNode node = new BinaryOperatorInstructionNode(Location.NONE, Opcode.IDIV, a, b);
-            instructions.add(node);
-            return node;
+            return appendInstruction(node);
         }
 
         /// Appends an object instantiation ({@code new}) with a [JavaType].
@@ -541,8 +560,7 @@ public final class BasicBlock {
         /// @return the new object node
         public NewObjectInstructionNode newObject(final JavaType type) {
             final NewObjectInstructionNode node = new NewObjectInstructionNode(Location.NONE, type);
-            instructions.add(node);
-            return node;
+            return appendInstruction(node);
         }
 
         /// Appends an object instantiation ({@code new}).
@@ -560,8 +578,7 @@ public final class BasicBlock {
         /// @return the new array node
         public NewArrayInstructionNode newArray(final JavaType arrayType, final Node length) {
             final NewArrayInstructionNode node = new NewArrayInstructionNode(Location.NONE, arrayType, length);
-            instructions.add(node);
-            return node;
+            return appendInstruction(node);
         }
 
         /// Appends an instanceof check with a [JavaType].
@@ -572,8 +589,7 @@ public final class BasicBlock {
         public TypeCheckInstructionNode instanceOf(final JavaType targetType, final Node targetNode) {
             final TypeCheckInstructionNode node = new TypeCheckInstructionNode(Location.NONE, Opcode.INSTANCEOF, targetType,
                     targetNode);
-            instructions.add(node);
-            return node;
+            return appendInstruction(node);
         }
 
         /// Appends a checkcast operation with a [JavaType].
@@ -584,8 +600,7 @@ public final class BasicBlock {
         public TypeCheckInstructionNode checkcast(final JavaType targetType, final Node targetNode) {
             final TypeCheckInstructionNode node = new TypeCheckInstructionNode(Location.NONE, Opcode.CHECKCAST, targetType,
                     targetNode);
-            instructions.add(node);
-            return node;
+            return appendInstruction(node);
         }
 
         /// Appends an instance method invocation ({@code invokevirtual}).
@@ -600,8 +615,7 @@ public final class BasicBlock {
                 final Node receiver, final List<Node> args) {
             final InvokeInstructionNode node = new InvokeInstructionNode(Location.NONE, Opcode.INVOKEVIRTUAL, owner, name,
                     methodType, false, receiver, args);
-            instructions.add(node);
-            return node;
+            return appendInstruction(node);
         }
 
         /// Appends a static method invocation ({@code invokestatic}).
@@ -615,8 +629,7 @@ public final class BasicBlock {
                 final List<Node> args) {
             final InvokeInstructionNode node = new InvokeInstructionNode(Location.NONE, Opcode.INVOKESTATIC, owner, name,
                     methodType, false, null, args);
-            instructions.add(node);
-            return node;
+            return appendInstruction(node);
         }
 
         /// Appends a void return ({@code return}).
@@ -624,8 +637,7 @@ public final class BasicBlock {
         /// @return the return node
         public ReturnInstructionNode returnVoid() {
             final ReturnInstructionNode node = new ReturnInstructionNode(Location.NONE);
-            instructions.add(node);
-            return node;
+            return appendInstruction(node);
         }
 
         /// Appends a value return (e.g. {@code ireturn}, {@code areturn}).
@@ -635,8 +647,7 @@ public final class BasicBlock {
         /// @return the return node
         public ReturnInstructionNode returnValue(final Opcode opcode, final Node value) {
             final ReturnInstructionNode node = new ReturnInstructionNode(Location.NONE, opcode, value);
-            instructions.add(node);
-            return node;
+            return appendInstruction(node);
         }
 
         /// Appends an unconditional jump ({@code goto}) to a target block reference.
@@ -646,8 +657,7 @@ public final class BasicBlock {
         /// @return the goto node
         public GotoInstructionNode goto_(final BlockRef target, final Map<StackSlot, Node> args) {
             final GotoInstructionNode node = new GotoInstructionNode(Location.NONE, Opcode.GOTO, target, args);
-            instructions.add(node);
-            return node;
+            return appendInstruction(node);
         }
 
         /// Appends an unconditional jump to a target block reference without stack arguments.
@@ -669,8 +679,7 @@ public final class BasicBlock {
                 final BlockRef elseBlock) {
             final BranchInstructionNode node = new BranchInstructionNode(Location.NONE, opcode, condition, target,
                     Map.of(), elseBlock, Map.of());
-            instructions.add(node);
-            return node;
+            return appendInstruction(node);
         }
 
         /// Appends an exception throw ({@code athrow}).
@@ -679,8 +688,18 @@ public final class BasicBlock {
         /// @return the throw node
         public ThrowInstructionNode athrow(final Node exception) {
             final ThrowInstructionNode node = new ThrowInstructionNode(Location.NONE, exception);
-            instructions.add(node);
+            return appendInstruction(node);
+        }
+
+        private <T extends InstructionNode> T appendInstruction(final T node) {
+            append(node);
             return node;
+        }
+
+        private static boolean isTerminator(final InstructionNode node) {
+            return node instanceof GotoInstructionNode || node instanceof BranchInstructionNode
+                    || node instanceof SwitchInstructionNode || node instanceof ReturnInstructionNode
+                    || node instanceof ThrowInstructionNode;
         }
 
         /// {@return the number of instructions in this builder}

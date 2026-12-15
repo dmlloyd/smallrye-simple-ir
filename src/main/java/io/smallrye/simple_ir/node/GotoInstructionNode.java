@@ -26,6 +26,9 @@ public final class GotoInstructionNode extends InstructionNode {
             final Map<StackSlot, Node> targetArgs) {
         super(location, JavaTypes.JT_VOID);
         this.opcode = Assert.checkNotNullParam("opcode", opcode);
+        if (opcode != Opcode.GOTO && opcode != Opcode.GOTO_W) {
+            throw new IllegalArgumentException("Unsupported goto opcode: " + opcode);
+        }
         this.targetBlock = Assert.checkNotNullParam("targetBlock", targetBlock);
         this.targetArgs = Map.copyOf(Assert.checkNotNullParam("targetArgs", targetArgs));
     }

@@ -22,6 +22,15 @@ public final class LookupSwitchInstructionNode extends SwitchInstructionNode {
     public LookupSwitchInstructionNode(final Location location, final Node keyNode,
             final BlockRef defaultBlock, final Map<StackSlot, Node> defaultArgs, final List<SwitchCase> cases) {
         super(location, keyNode, defaultBlock, defaultArgs, cases);
+        final List<SwitchCase> validatedCases = cases();
+        for (int i = 1; i < validatedCases.size(); i++) {
+            final int prev = validatedCases.get(i - 1).caseValue();
+            final int curr = validatedCases.get(i).caseValue();
+            if (curr <= prev) {
+                throw new IllegalArgumentException(
+                        "LookupSwitch cases must be strictly ascending, found " + prev + " followed by " + curr);
+            }
+        }
     }
 
     @Override

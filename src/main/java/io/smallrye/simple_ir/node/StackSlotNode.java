@@ -41,7 +41,7 @@ public final class StackSlotNode extends Node {
     /// @param verificationType the verification type info (must not be {@code null})
     public StackSlotNode(final Location location, final StackSlot slot, final TypeKind typeKind,
             final VerificationTypeInfo verificationType) {
-        super(location, Util.fromVerificationType(verificationType));
+        super(location, Util.fromVerificationType(typeKind, verificationType));
         this.slot = Assert.checkNotNullParam("slot", slot);
     }
 

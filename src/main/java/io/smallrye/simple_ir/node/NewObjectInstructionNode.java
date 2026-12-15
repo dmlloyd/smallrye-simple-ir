@@ -17,7 +17,11 @@ public final class NewObjectInstructionNode extends InstructionNode {
     /// @param objectType the type of the object to instantiate (must not be {@code null})
     public NewObjectInstructionNode(final Location location, final JavaType objectType) {
         super(location, objectType);
-        this.objectType = Assert.checkNotNullParam("objectType", objectType);
+        Assert.checkNotNullParam("objectType", objectType);
+        if (!objectType.isClass() && !objectType.isUninitialized()) {
+            throw new IllegalArgumentException("NewObject target must be a class or uninitialized type: " + objectType);
+        }
+        this.objectType = objectType;
     }
 
     /// Constructs a new object instruction node with a [ClassDesc].

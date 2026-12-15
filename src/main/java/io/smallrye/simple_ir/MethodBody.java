@@ -105,9 +105,9 @@ public final class MethodBody {
         return parameterSlots;
     }
 
-    /// {@return the live list of block references in this method body}
+    /// {@return an unmodifiable view of the list of block references in this method body}
     public List<BlockRef> blocks() {
-        return blocks;
+        return Collections.unmodifiableList(blocks);
     }
 
     /// {@return the current basic block associated with the given block reference, or {@code null} if not found}
@@ -235,6 +235,9 @@ public final class MethodBody {
         if (block.ref().body() != this) {
             throw new IllegalArgumentException("Block reference belongs to a different MethodBody");
         }
+        if (blockMap.containsKey(block.ref())) {
+            throw new IllegalArgumentException("Block reference is already present in this MethodBody");
+        }
         blocks.add(block.ref());
         blockMap.put(block.ref(), block);
         version++;
@@ -249,6 +252,9 @@ public final class MethodBody {
         Assert.checkNotNullParam("newBlock", newBlock);
         if (newBlock.ref().body() != this) {
             throw new IllegalArgumentException("Block reference belongs to a different MethodBody");
+        }
+        if (blockMap.containsKey(newBlock.ref())) {
+            throw new IllegalArgumentException("Block reference is already present in this MethodBody");
         }
         final int index = blocks.indexOf(target);
         if (index < 0) {
@@ -515,6 +521,10 @@ public final class MethodBody {
 
         for (int i = 0; i < methodType.parameterCount(); i++) {
             final JavaType pType = methodType.parameterType(i);
+            if (pType.isVoid() || pType.isTop() || pType.isNull()
+                    || pType.isUninitialized() || pType.isUninitializedThis()) {
+                throw new IllegalArgumentException("Invalid formal parameter type at index " + i + ": " + pType);
+            }
             final LocalSlot pSlot = PinnedLocalSlot.pinned(slotIndex, pType, "arg" + i);
             paramSlots.add(pSlot);
             formalNodes.add(new LocalSlotNode(Location.NONE, pSlot, pType));

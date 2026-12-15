@@ -24,6 +24,11 @@ public final class ArrayStoreInstructionNode extends InstructionNode {
             final Node valueNode) {
         super(location, JavaTypes.JT_VOID);
         this.opcode = Assert.checkNotNullParam("opcode", opcode);
+        switch (opcode) {
+            case IASTORE, LASTORE, FASTORE, DASTORE, AASTORE, BASTORE, CASTORE, SASTORE -> {
+            }
+            default -> throw new IllegalArgumentException("Unsupported array store opcode: " + opcode);
+        }
         this.arrayNode = Assert.checkNotNullParam("arrayNode", arrayNode);
         this.indexNode = Assert.checkNotNullParam("indexNode", indexNode);
         this.valueNode = Assert.checkNotNullParam("valueNode", valueNode);

@@ -24,13 +24,26 @@ public final class NewMultiArrayInstructionNode extends InstructionNode {
     /// @param dimensionNodes the dimension length nodes (must not be {@code null})
     public NewMultiArrayInstructionNode(final Location location, final ClassDesc arrayDesc, final int dimensions,
             final List<Node> dimensionNodes) {
-        super(location, JavaType.of(arrayDesc));
-        this.arrayDesc = Assert.checkNotNullParam("arrayDesc", arrayDesc);
-        if (dimensions <= 0) {
-            throw new IllegalArgumentException("Dimensions must be positive: " + dimensions);
+        super(location, JavaType.of(Assert.checkNotNullParam("arrayDesc", arrayDesc)));
+        if (!arrayDesc.isArray()) {
+            throw new IllegalArgumentException("arrayDesc must be an array descriptor: " + arrayDesc.displayName());
         }
+        int rank = 0;
+        ClassDesc cur = arrayDesc;
+        while (cur.isArray()) {
+            rank++;
+            cur = cur.componentType();
+        }
+        if (dimensions <= 0 || dimensions > rank) {
+            throw new IllegalArgumentException("Dimensions (" + dimensions + ") must be between 1 and " + rank);
+        }
+        this.arrayDesc = arrayDesc;
         this.dimensions = dimensions;
         this.dimensionNodes = List.copyOf(Assert.checkNotNullParam("dimensionNodes", dimensionNodes));
+        if (this.dimensionNodes.size() != dimensions) {
+            throw new IllegalArgumentException(
+                    "Expected " + dimensions + " dimension nodes, got " + this.dimensionNodes.size());
+        }
     }
 
     /// {@return the array type descriptor}

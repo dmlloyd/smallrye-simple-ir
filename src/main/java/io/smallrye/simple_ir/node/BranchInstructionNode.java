@@ -50,6 +50,17 @@ public final class BranchInstructionNode extends InstructionNode {
             final BlockRef elseBlock, final Map<StackSlot, Node> elseArgs) {
         super(location, JavaTypes.JT_VOID);
         this.opcode = Assert.checkNotNullParam("opcode", opcode);
+        final boolean twoOperand = switch (opcode) {
+            case IF_ICMPEQ, IF_ICMPNE, IF_ICMPLT, IF_ICMPGE, IF_ICMPGT, IF_ICMPLE, IF_ACMPEQ, IF_ACMPNE -> true;
+            case IFEQ, IFNE, IFLT, IFGE, IFGT, IFLE, IFNULL, IFNONNULL -> false;
+            default -> throw new IllegalArgumentException("Unsupported branch opcode: " + opcode);
+        };
+        if (twoOperand && rightNode == null) {
+            throw new IllegalArgumentException("Two-operand branch opcode requires non-null rightNode: " + opcode);
+        }
+        if (!twoOperand && rightNode != null) {
+            throw new IllegalArgumentException("Single-operand branch opcode must have null rightNode: " + opcode);
+        }
         this.leftNode = Assert.checkNotNullParam("leftNode", leftNode);
         this.rightNode = rightNode;
         this.targetBlock = Assert.checkNotNullParam("targetBlock", targetBlock);

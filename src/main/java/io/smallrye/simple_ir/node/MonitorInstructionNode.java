@@ -19,6 +19,9 @@ public final class MonitorInstructionNode extends InstructionNode {
     public MonitorInstructionNode(final Location location, final Opcode opcode, final Node objectNode) {
         super(location, JavaTypes.JT_VOID);
         this.opcode = Assert.checkNotNullParam("opcode", opcode);
+        if (opcode != Opcode.MONITORENTER && opcode != Opcode.MONITOREXIT) {
+            throw new IllegalArgumentException("Unsupported monitor opcode: " + opcode);
+        }
         this.objectNode = Assert.checkNotNullParam("objectNode", objectNode);
     }
 

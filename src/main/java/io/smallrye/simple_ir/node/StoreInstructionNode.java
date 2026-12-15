@@ -5,6 +5,7 @@ import java.lang.classfile.Opcode;
 import io.smallrye.common.constraint.Assert;
 import io.smallrye.simple_ir.LocalSlot;
 import io.smallrye.simple_ir.Location;
+import io.smallrye.simple_ir.impl.Util;
 import io.smallrye.simple_ir.type.JavaTypes;
 
 /// An instruction node representing a local variable store operation (e.g. {@code istore}, {@code astore}).
@@ -23,6 +24,9 @@ public final class StoreInstructionNode extends InstructionNode {
         super(location, JavaTypes.JT_VOID);
         this.opcode = Assert.checkNotNullParam("opcode", opcode);
         this.slot = Assert.checkNotNullParam("slot", slot);
+        if (Util.storeOpcodeTypeKind(opcode) != slot.typeKind().asLoadable()) {
+            throw new IllegalArgumentException("Store opcode " + opcode + " is incompatible with slot type " + slot.type());
+        }
         this.valueNode = Assert.checkNotNullParam("valueNode", valueNode);
     }
 

@@ -120,26 +120,126 @@ public final class Util {
     /// {@return the resulting [JavaType] produced by a constant load opcode}
     ///
     /// @param opcode the constant opcode (must not be {@code null})
-    /// @param desc   the constant value descriptor (may be {@code null})
+    /// @param desc   the constant value descriptor (may be {@code null} for {@code aconst_null})
+    /// @throws IllegalArgumentException if {@code opcode} is unsupported or {@code desc} is incompatible with {@code opcode}
     public static JavaType constantType(final Opcode opcode, final ConstantDesc desc) {
         Assert.checkNotNullParam("opcode", opcode);
         return switch (opcode) {
-            case ACONST_NULL -> JavaTypes.JT_NULL;
-            case ICONST_M1, ICONST_0, ICONST_1, ICONST_2, ICONST_3, ICONST_4, ICONST_5, BIPUSH, SIPUSH ->
-                JavaTypes.JT_INT;
-            case LCONST_0, LCONST_1 -> JavaTypes.JT_LONG;
-            case FCONST_0, FCONST_1, FCONST_2 -> JavaTypes.JT_FLOAT;
-            case DCONST_0, DCONST_1 -> JavaTypes.JT_DOUBLE;
-            case LDC, LDC_W, LDC2_W -> switch (desc) {
-                case Integer _ -> JavaTypes.JT_INT;
-                case Long _ -> JavaTypes.JT_LONG;
-                case Float _ -> JavaTypes.JT_FLOAT;
-                case Double _ -> JavaTypes.JT_DOUBLE;
-                case String _ -> JavaTypes.JT_STRING;
-                case ClassDesc _ -> JavaTypes.JT_CLASS;
-                default -> JavaTypes.JT_OBJECT;
-            };
+            case ACONST_NULL -> {
+                if (desc != null) {
+                    throw new IllegalArgumentException("ACONST_NULL must have null constantValue, got: " + desc);
+                }
+                yield JavaTypes.JT_NULL;
+            }
+            case ICONST_M1 -> checkIntConstant(opcode, desc, -1, -1);
+            case ICONST_0 -> checkIntConstant(opcode, desc, 0, 0);
+            case ICONST_1 -> checkIntConstant(opcode, desc, 1, 1);
+            case ICONST_2 -> checkIntConstant(opcode, desc, 2, 2);
+            case ICONST_3 -> checkIntConstant(opcode, desc, 3, 3);
+            case ICONST_4 -> checkIntConstant(opcode, desc, 4, 4);
+            case ICONST_5 -> checkIntConstant(opcode, desc, 5, 5);
+            case BIPUSH -> checkIntConstant(opcode, desc, Byte.MIN_VALUE, Byte.MAX_VALUE);
+            case SIPUSH -> checkIntConstant(opcode, desc, Short.MIN_VALUE, Short.MAX_VALUE);
+            case LCONST_0 -> checkLongConstant(opcode, desc, 0L);
+            case LCONST_1 -> checkLongConstant(opcode, desc, 1L);
+            case FCONST_0 -> checkFloatConstant(opcode, desc, 0.0f);
+            case FCONST_1 -> checkFloatConstant(opcode, desc, 1.0f);
+            case FCONST_2 -> checkFloatConstant(opcode, desc, 2.0f);
+            case DCONST_0 -> checkDoubleConstant(opcode, desc, 0.0d);
+            case DCONST_1 -> checkDoubleConstant(opcode, desc, 1.0d);
+            case LDC, LDC_W, LDC2_W -> {
+                if (desc == null) {
+                    throw new IllegalArgumentException("Constant value cannot be null for opcode: " + opcode);
+                }
+                yield switch (desc) {
+                    case Integer _ -> JavaTypes.JT_INT;
+                    case Long _ -> JavaTypes.JT_LONG;
+                    case Float _ -> JavaTypes.JT_FLOAT;
+                    case Double _ -> JavaTypes.JT_DOUBLE;
+                    case String _ -> JavaTypes.JT_STRING;
+                    case ClassDesc _ -> JavaTypes.JT_CLASS;
+                    default -> JavaTypes.JT_OBJECT;
+                };
+            }
             default -> throw new IllegalArgumentException("Unsupported constant opcode: " + opcode);
+        };
+    }
+
+    private static JavaType checkIntConstant(final Opcode opcode, final ConstantDesc desc, final int min, final int max) {
+        if (!(desc instanceof Integer i) || i.intValue() < min || i.intValue() > max) {
+            throw new IllegalArgumentException("Invalid constant value for " + opcode + ": " + desc);
+        }
+        return JavaTypes.JT_INT;
+    }
+
+    private static JavaType checkLongConstant(final Opcode opcode, final ConstantDesc desc, final long expected) {
+        if (!(desc instanceof Long l) || l.longValue() != expected) {
+            throw new IllegalArgumentException("Invalid constant value for " + opcode + ": " + desc);
+        }
+        return JavaTypes.JT_LONG;
+    }
+
+    private static JavaType checkFloatConstant(final Opcode opcode, final ConstantDesc desc, final float expected) {
+        if (!(desc instanceof Float f) || Float.floatToRawIntBits(f.floatValue()) != Float.floatToRawIntBits(expected)) {
+            throw new IllegalArgumentException("Invalid constant value for " + opcode + ": " + desc);
+        }
+        return JavaTypes.JT_FLOAT;
+    }
+
+    private static JavaType checkDoubleConstant(final Opcode opcode, final ConstantDesc desc, final double expected) {
+        if (!(desc instanceof Double d)
+                || Double.doubleToRawLongBits(d.doubleValue()) != Double.doubleToRawLongBits(expected)) {
+            throw new IllegalArgumentException("Invalid constant value for " + opcode + ": " + desc);
+        }
+        return JavaTypes.JT_DOUBLE;
+    }
+
+    /// Validates that a [TypeKind] is compatible with a [VerificationTypeInfo].
+    ///
+    /// @param typeKind the declared type kind (must not be {@code null})
+    /// @param verificationType the verification type info (must not be {@code null})
+    /// @return the Java type derived from {@code verificationType}
+    /// @throws IllegalArgumentException if {@code typeKind} is incompatible with {@code verificationType}
+    public static JavaType fromVerificationType(final TypeKind typeKind, final VerificationTypeInfo verificationType) {
+        Assert.checkNotNullParam("typeKind", typeKind);
+        Assert.checkNotNullParam("verificationType", verificationType);
+        final JavaType vtiType = fromVerificationType(verificationType);
+        if (!vtiType.isTop() && vtiType.typeKind().asLoadable() != typeKind.asLoadable()) {
+            throw new IllegalArgumentException(
+                    "TypeKind " + typeKind + " is incompatible with verification type " + verificationType);
+        }
+        return vtiType;
+    }
+
+    /// {@return the computational loadable [TypeKind] for a local load opcode}
+    ///
+    /// @param opcode the load opcode (must not be {@code null})
+    /// @throws IllegalArgumentException if {@code opcode} is not a local variable load opcode
+    public static TypeKind loadOpcodeTypeKind(final Opcode opcode) {
+        Assert.checkNotNullParam("opcode", opcode);
+        return switch (opcode) {
+            case ILOAD, ILOAD_0, ILOAD_1, ILOAD_2, ILOAD_3, ILOAD_W -> TypeKind.INT;
+            case LLOAD, LLOAD_0, LLOAD_1, LLOAD_2, LLOAD_3, LLOAD_W -> TypeKind.LONG;
+            case FLOAD, FLOAD_0, FLOAD_1, FLOAD_2, FLOAD_3, FLOAD_W -> TypeKind.FLOAT;
+            case DLOAD, DLOAD_0, DLOAD_1, DLOAD_2, DLOAD_3, DLOAD_W -> TypeKind.DOUBLE;
+            case ALOAD, ALOAD_0, ALOAD_1, ALOAD_2, ALOAD_3, ALOAD_W -> TypeKind.REFERENCE;
+            default -> throw new IllegalArgumentException("Unsupported load opcode: " + opcode);
+        };
+    }
+
+    /// {@return the computational loadable [TypeKind] for a local store opcode}
+    ///
+    /// @param opcode the store opcode (must not be {@code null})
+    /// @throws IllegalArgumentException if {@code opcode} is not a local variable store opcode
+    public static TypeKind storeOpcodeTypeKind(final Opcode opcode) {
+        Assert.checkNotNullParam("opcode", opcode);
+        return switch (opcode) {
+            case ISTORE, ISTORE_0, ISTORE_1, ISTORE_2, ISTORE_3, ISTORE_W -> TypeKind.INT;
+            case LSTORE, LSTORE_0, LSTORE_1, LSTORE_2, LSTORE_3, LSTORE_W -> TypeKind.LONG;
+            case FSTORE, FSTORE_0, FSTORE_1, FSTORE_2, FSTORE_3, FSTORE_W -> TypeKind.FLOAT;
+            case DSTORE, DSTORE_0, DSTORE_1, DSTORE_2, DSTORE_3, DSTORE_W -> TypeKind.DOUBLE;
+            case ASTORE, ASTORE_0, ASTORE_1, ASTORE_2, ASTORE_3, ASTORE_W -> TypeKind.REFERENCE;
+            default -> throw new IllegalArgumentException("Unsupported store opcode: " + opcode);
         };
     }
 

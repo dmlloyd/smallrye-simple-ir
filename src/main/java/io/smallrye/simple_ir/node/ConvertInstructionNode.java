@@ -22,10 +22,32 @@ public final class ConvertInstructionNode extends InstructionNode {
     /// @param operandNode the operand node to convert (must not be {@code null})
     public ConvertInstructionNode(final Location location, final Opcode opcode,
             final TypeKind fromType, final TypeKind toType, final Node operandNode) {
-        super(location, toType);
+        super(location, Assert.checkNotNullParam("toType", toType));
         this.opcode = Assert.checkNotNullParam("opcode", opcode);
         this.fromType = Assert.checkNotNullParam("fromType", fromType);
-        this.toType = Assert.checkNotNullParam("toType", toType);
+        this.toType = toType;
+        final boolean valid = switch (opcode) {
+            case I2L -> fromType == TypeKind.INT && toType == TypeKind.LONG;
+            case I2F -> fromType == TypeKind.INT && toType == TypeKind.FLOAT;
+            case I2D -> fromType == TypeKind.INT && toType == TypeKind.DOUBLE;
+            case L2I -> fromType == TypeKind.LONG && toType == TypeKind.INT;
+            case L2F -> fromType == TypeKind.LONG && toType == TypeKind.FLOAT;
+            case L2D -> fromType == TypeKind.LONG && toType == TypeKind.DOUBLE;
+            case F2I -> fromType == TypeKind.FLOAT && toType == TypeKind.INT;
+            case F2L -> fromType == TypeKind.FLOAT && toType == TypeKind.LONG;
+            case F2D -> fromType == TypeKind.FLOAT && toType == TypeKind.DOUBLE;
+            case D2I -> fromType == TypeKind.DOUBLE && toType == TypeKind.INT;
+            case D2L -> fromType == TypeKind.DOUBLE && toType == TypeKind.LONG;
+            case D2F -> fromType == TypeKind.DOUBLE && toType == TypeKind.FLOAT;
+            case I2B -> fromType == TypeKind.INT && toType == TypeKind.BYTE;
+            case I2C -> fromType == TypeKind.INT && toType == TypeKind.CHAR;
+            case I2S -> fromType == TypeKind.INT && toType == TypeKind.SHORT;
+            default -> throw new IllegalArgumentException("Unsupported conversion opcode: " + opcode);
+        };
+        if (!valid) {
+            throw new IllegalArgumentException(
+                    "Conversion opcode " + opcode + " is incompatible with " + fromType + " -> " + toType);
+        }
         this.operandNode = Assert.checkNotNullParam("operandNode", operandNode);
     }
 

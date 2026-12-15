@@ -19,8 +19,18 @@ public final class ReturnInstructionNode extends InstructionNode {
     public ReturnInstructionNode(final Location location, final Opcode opcode, final Node returnValueNode) {
         super(location, JavaTypes.JT_VOID);
         this.opcode = Assert.checkNotNullParam("opcode", opcode);
-        if (opcode != Opcode.RETURN && returnValueNode == null) {
-            throw new IllegalArgumentException("Return value cannot be null for opcode: " + opcode);
+        switch (opcode) {
+            case RETURN -> {
+                if (returnValueNode != null) {
+                    throw new IllegalArgumentException("RETURN instruction cannot have a return value");
+                }
+            }
+            case IRETURN, LRETURN, FRETURN, DRETURN, ARETURN -> {
+                if (returnValueNode == null) {
+                    throw new IllegalArgumentException("Return value cannot be null for opcode: " + opcode);
+                }
+            }
+            default -> throw new IllegalArgumentException("Unsupported return opcode: " + opcode);
         }
         this.returnValueNode = returnValueNode;
     }
