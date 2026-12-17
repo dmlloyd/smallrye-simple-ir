@@ -761,4 +761,50 @@ public final class SimpleIRRoundTripTest {
         assertEquals("str", mergeMh.invokeExact(1));
         assertEquals(Integer.valueOf(1), mergeMh.invokeExact(0));
     }
+
+    /// Static helper used to test interleaved constant operands between stack-resident operands.
+    public static String combineArgs(final String prefix, final int index, final String[] suffix) {
+        return prefix + ":" + index + ":" + suffix[0];
+    }
+
+    /// Tests round-tripping calls where a pure constant operand ([io.smallrye.simple_ir.node.ConstantInstructionNode])
+    /// appears between stack-resident instruction operands (such as `Load` and `Checkcast`).
+    @Test
+    public void testInterleavedConstantOperandRoundTrip() throws Throwable {
+        final ClassDesc sampleClass = ClassDesc.of("io.smallrye.simple_ir.InterleavedConstSample");
+        final ClassDesc listDesc = ClassDesc.of("java.util.List");
+        final ClassDesc stringArrayDesc = CD_String.arrayType();
+        final MethodTypeDesc methodDesc = MethodTypeDesc.of(CD_String, CD_String, listDesc);
+
+        final byte[] origBytes = ClassFile.of().build(sampleClass, clb -> {
+            clb.withFlags(Modifier.PUBLIC);
+            clb.withMethod("call", methodDesc, Modifier.PUBLIC | Modifier.STATIC, mb -> mb.withCode(cb -> {
+                cb.aload(0); // stack: [Load(p0)]
+                cb.iconst_0(); // constant between two stack-resident operands
+                cb.aload(1);
+                cb.iconst_0();
+                cb.anewarray(CD_String);
+                cb.invokeinterface(listDesc, "toArray",
+                        MethodTypeDesc.of(ConstantDescs.CD_Object.arrayType(),
+                                ConstantDescs.CD_Object.arrayType()));
+                cb.checkcast(stringArrayDesc); // simStack: [Load(p0), Checkcast]
+                cb.invokestatic(ClassDesc.of(SimpleIRRoundTripTest.class.getName()), "combineArgs",
+                        MethodTypeDesc.of(CD_String, CD_String, CD_int, stringArrayDesc));
+                cb.astore(0);
+                cb.aload(0);
+                cb.areturn();
+            }));
+        });
+
+        final ClassModel origModel = ClassFile.of().parse(origBytes);
+        final byte[] transformed = ClassFile.of().transformClass(origModel,
+                java.lang.classfile.ClassTransform.transformingMethodBodies(
+                        SimpleIR.defaultInstance().transformCode(_ -> {
+                        })));
+
+        final Class<?> loaded = MethodHandles.lookup().defineClass(transformed);
+        final var mh = MethodHandles.lookup().findStatic(loaded, "call",
+                MethodType.methodType(String.class, String.class, java.util.List.class));
+        assertEquals("a:0:b", (String) mh.invokeExact("a", java.util.List.of("b")));
+    }
 }

@@ -2075,11 +2075,16 @@ public final class SimpleIR {
                 return;
             }
             if (needsSpill.contains(node) || indexOfIdentity(simStack, node) >= 0 || blockInstructions.contains(node)
-                    || !(node instanceof InstructionNode childInst)) {
+                    || !(node instanceof InstructionNode childInst) || isPureConstant(node)) {
                 out.add(node);
                 return;
             }
-            for (final Node op : operandsOf(childInst)) {
+            final List<Node> ops = operandsOf(childInst);
+            if (ops.isEmpty()) {
+                out.add(node);
+                return;
+            }
+            for (final Node op : ops) {
                 collectEvalLeaves(op, simStack, out);
             }
         }
