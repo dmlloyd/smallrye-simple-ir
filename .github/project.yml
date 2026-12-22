@@ -1,0 +1,5 @@
+name: SmallRye Simple IR
+# for this project, always set next-version to the next *minor* unless it's on a stable branch!
+release:
+  current-version: "0.0.0"
+  next-version: "1.0.0-SNAPSHOT"
